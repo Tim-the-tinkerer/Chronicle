@@ -4,7 +4,7 @@ A personal time machine for one folder at a time. Chronicle watches the folder a
 
 The cost of a full copy, times the number of versions, is what history usually costs. Chronicle keeps the new bytes.
 
-**Version:** 1.0.34 — see [CHANGELOG.md](CHANGELOG.md). The vault format is [FORMAT.md](FORMAT.md), `CHRONICLE/1`.
+**Version:** 1.0.35 — see [CHANGELOG.md](CHANGELOG.md). The vault format is [FORMAT.md](FORMAT.md), `CHRONICLE/1`.
 
 **GitHub:** [Tim-the-tinkerer](https://github.com/Tim-the-tinkerer)
 
@@ -24,9 +24,9 @@ The schedule is every 15 minutes by default. It can be hourly, daily, or manual.
 
 Every version from the last 24 hours is kept. After that Chronicle keeps the oldest version in each hour for 30 days, then the oldest version of each day. The newest version stays. Opening Chronicle applies that to the history already on disk. When Chronicle removes older versions, it names them and says how much space that freed. If the kept versions still use those bytes, it says so. Each folder keeps a thinning history under its version list. That history records when a pass removed versions, which versions, and how much space it freed, and it shows a total since logging began. Earlier runs are not included. The version list updates after a snapshot, a delete, a cleanup, and that thinning. The newest day stays open. Each earlier day is collapsed until you open it to look at those versions or restore one. A refresh that started earlier does not replace the list. Switching folders clears that list immediately, so a version from one folder cannot be deleted or restored as if it belonged to another. A label typed for one folder is not applied when the menu snapshots a different folder.
 
-Opening Chronicle checks each automatically watched folder against its latest version and saves a version when something changed while the app was closed, including an empty folder added or removed. A folder it still cannot read is not, by itself, a change. That check uses each file's size and modification time. Re-read Every File reads every byte. A manual folder is left until you snapshot it. Opening a history, and the check the schedule does every 20 seconds, read the drive without blocking the window.
+Opening Chronicle checks each automatically watched folder against its latest version and saves a version when something changed while the app was closed, including an empty folder added or removed. A folder it still cannot read is not, by itself, a change. That check uses each file's size and modification time. Re-read Every File reads every byte. A manual folder is left until you snapshot it. Opening a history, and a check made when a folder's interval has passed, read the drive without blocking the window.
 
-Closing the window leaves Chronicle in the menu bar and takes it out of the Dock. The schedule keeps running. The menu lists each folder, can snapshot one, and has Show Chronicle. Quit is in that menu. Close does not quit.
+Closing the window leaves Chronicle in the menu bar and takes it out of the Dock. The schedule keeps running. The menu lists each folder, can snapshot one, and has Show Chronicle. Quit is in that menu. Close does not quit. Chronicle opens at login, and each automatic folder is checked when its interval has passed even if that change was missed.
 
 History lives on this Mac by default, in `~/Library/Application Support/Chronicle/Vaults/`. When you add a folder, you can keep the snapshots there, or choose a folder or another drive. Store Snapshots copies an existing history to the new place, checks every version there, and compares those version ids with the original. It saves the new location and removes the old copy only when the ids match. An interrupted copy, a version list that cannot be read, or a short copy leaves the original where it is. The next folder you add can use that place again. The watched folder is only read. Show History opens the snapshot folder. If the drive is unplugged, the folder stays in the list and Chronicle says the snapshots are unavailable.
 

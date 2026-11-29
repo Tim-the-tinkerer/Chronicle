@@ -71,10 +71,18 @@ final class AppModel: ObservableObject {
     private var working = false
     private var dirty = Set<String>()
     private var dirtyGen: [String: Int] = [:]
-    /// When an automatic check saved nothing. The schedule waits out that folder's interval
-    /// instead of choosing it again every 20 seconds and starving the folders after it.
+    /// When an automatic check last finished without a new version. The schedule waits out
+    /// that folder's interval instead of choosing it again on the next tick.
     private var lastAutomaticCheck: [String: Date] = [:]
+    /// Last version time already known. A tick does not list that history again.
+    private var savedAt: [String: Date] = [:]
+    /// Folders whose version time is known, including a history that has no versions yet.
+    private var versionKnown = Set<String>()
     private var catchUpQueue: [String] = []
+    /// True from the launch pass until those checks finish. Interval checks wait.
+    private var catchUpActive = false
+    /// Keeps the schedule out of App Nap while the window is hidden. The Mac can still sleep.
+    private var scheduleActivity: NSObjectProtocol?
     /// Snapshot requests made while one is already running, in the order they were made.
     private var pendingUser: [(id: String, reason: String, verify: Bool)] = []
     /// A schedule check is reading the vault off the main thread.
@@ -186,10 +194,18 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async { self?.markDirty(root) }
         }
         rewatch()
+        if scheduleActivity == nil {
+            scheduleActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "Checking watched folders on their schedule."
+            )
+        }
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 20, repeats: true) { [weak self] _ in
             self?.tick()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
         refresh()
     }
 
@@ -202,10 +218,14 @@ final class AppModel: ObservableObject {
             guard SnapshotPlace.isReachable(library.vault) else { return nil }
             return library.id
         }
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty else {
+            catchUpActive = false
+            return
+        }
         work.async {
             DispatchQueue.main.async {
                 self.catchUpQueue.append(contentsOf: ids)
+                self.catchUpActive = true
                 self.catchUpNext()
             }
         }
@@ -224,6 +244,34 @@ final class AppModel: ObservableObject {
             }
             return
         }
+        catchUpActive = false
+    }
+
+    private func endCatchUp() {
+        catchUpQueue.removeAll()
+        catchUpActive = false
+    }
+
+    private func forgetSchedule(_ id: String) {
+        lastAutomaticCheck.removeValue(forKey: id)
+        savedAt.removeValue(forKey: id)
+        versionKnown.remove(id)
+        catchUpQueue.removeAll { $0 == id }
+        if catchUpQueue.isEmpty, !working {
+            catchUpActive = false
+        }
+    }
+
+    /// A version time we already read. Later ticks use this instead of listing the history.
+    private func rememberSaved(_ id: String, created: String) {
+        savedAt[id] = TimeText.parse(created) ?? Date()
+        versionKnown.insert(id)
+    }
+
+    private func rememberListed(_ id: String, created: String) {
+        guard let date = TimeText.parse(created) else { return }
+        savedAt[id] = date
+        versionKnown.insert(id)
     }
 
     func addFolder() {
@@ -351,6 +399,7 @@ final class AppModel: ObservableObject {
         let id = library.id
         libraries.removeAll { $0.id == id }
         dirty.remove(id)
+        forgetSchedule(id)
         if selection == id {
             selection = libraries.first?.id
             UserDefaults.standard.set(selection, forKey: defaultsKey)
@@ -457,7 +506,9 @@ final class AppModel: ObservableObject {
                     if self.dirtyGen[id] == generation {
                         self.dirty.remove(id)
                     }
-                    if snap == nil && (reason == "watch" || reason == "catchup") {
+                    if let snap {
+                        self.rememberSaved(id, created: snap.created)
+                    } else if reason == "watch" || reason == "catchup" {
                         self.lastAutomaticCheck[id] = Date()
                     }
                     self.selectedIsDirty = self.dirty.contains(self.selection ?? "")
@@ -499,7 +550,7 @@ final class AppModel: ObservableObject {
                     }
                     if stoppedLate {
                         self.pendingUser.removeAll()
-                        self.catchUpQueue.removeAll()
+                        self.endCatchUp()
                     } else {
                         self.resumeWork(completion)
                     }
@@ -512,8 +563,11 @@ final class AppModel: ObservableObject {
                         self.banner = "Stopped. The version was not saved."
                         self.lastAutomaticCheck[id] = Date()
                         self.pendingUser.removeAll()
-                        self.catchUpQueue.removeAll()
+                        self.endCatchUp()
                     } else {
+                        if reason == "watch" || reason == "catchup" {
+                            self.lastAutomaticCheck[id] = Date()
+                        }
                         self.banner = error.localizedDescription
                         self.resumeWork(completion)
                     }
@@ -533,7 +587,7 @@ final class AppModel: ObservableObject {
         snapshotStopping = true
         snapshotCancel.raise()
         pendingUser.removeAll()
-        catchUpQueue.removeAll()
+        endCatchUp()
         banner = "Stopping…"
     }
 
@@ -615,6 +669,9 @@ final class AppModel: ObservableObject {
                 self.summaries = heads
                 self.glances = shown
                 self.latestDate = heads.first.flatMap { TimeText.parse($0.created) }
+                if let created = heads.first?.created {
+                    self.rememberListed(libraryID, created: created)
+                }
                 self.skipLine = skip
                 self.thinningLog = history.log
                 self.thinningReadable = history.readable
@@ -940,6 +997,7 @@ final class AppModel: ObservableObject {
         }
         guard launchPassPending else { return }
         launchPassPending = false
+        catchUpActive = true
         let vaults = libraries.map { (name: $0.name, vault: $0.vault) }
         let nameEach = vaults.count > 1
         work.async {
@@ -1297,26 +1355,50 @@ final class AppModel: ObservableObject {
     }
 
     private func tick() {
-        guard !working, !scheduling else { return }
+        guard !working, !scheduling, !catchUpActive, !launchPassPending else { return }
         let now = Date()
-        let candidates = libraries.compactMap { library -> (id: String, source: String, vault: String, interval: TimeInterval, checked: Date?)? in
-            guard dirty.contains(library.id), let interval = Policy.seconds(library.policy) else { return nil }
-            return (library.id, library.source, library.vault, interval, lastAutomaticCheck[library.id])
+        let candidates = libraries.map { library in
+            (
+                id: library.id,
+                source: library.source,
+                vault: library.vault,
+                interval: Policy.seconds(library.policy),
+                latest: savedAt[library.id],
+                checked: lastAutomaticCheck[library.id],
+                known: versionKnown.contains(library.id) || lastAutomaticCheck[library.id] != nil
+            )
         }
-        guard !candidates.isEmpty else { return }
+        guard candidates.contains(where: { $0.interval != nil }) else { return }
         scheduling = true
         work.async {
-            var due: [(id: String, interval: TimeInterval, latest: Date?, checked: Date?)] = []
+            var ready: [(id: String, interval: TimeInterval?, dirty: Bool, latest: Date?, checked: Date?)] = []
+            var seed: (id: String, vault: String, interval: TimeInterval, checked: Date?)?
             for item in candidates {
+                guard item.interval != nil else { continue }
                 if !FileManager.default.fileExists(atPath: item.source) { continue }
                 if !SnapshotPlace.isReachable(item.vault) { continue }
-                let latest = Vault.latestDate(URL(fileURLWithPath: item.vault))
-                due.append((item.id, item.interval, latest, item.checked))
+                if item.known {
+                    ready.append((item.id, item.interval, false, item.latest, item.checked))
+                } else if seed == nil, let interval = item.interval {
+                    seed = (item.id, item.vault, interval, item.checked)
+                }
             }
-            let chosen = Self.nextDue(due, now: now)
+            var seeded: (id: String, latest: Date?)?
+            if let seed {
+                let latest = Vault.latestDate(URL(fileURLWithPath: seed.vault))
+                seeded = (seed.id, latest)
+                ready.append((seed.id, seed.interval, false, latest, seed.checked))
+            }
+            let chosen = Self.dueFolder(ready, now: now)
             DispatchQueue.main.async {
                 self.scheduling = false
-                guard let chosen, !self.working, self.dirty.contains(chosen) else { return }
+                if let seeded {
+                    self.versionKnown.insert(seeded.id)
+                    if let latest = seeded.latest {
+                        self.savedAt[seeded.id] = latest
+                    }
+                }
+                guard !self.launchPassPending, !self.catchUpActive, !self.working, let chosen else { return }
                 self.takeSnapshot(libraryID: chosen, reason: "watch", verify: false)
             }
         }
@@ -1333,6 +1415,19 @@ final class AppModel: ObservableObject {
             return item.id
         }
         return nil
+    }
+
+    /// The first automatic folder whose interval has passed. A missed change still qualifies.
+    /// `dirty` is ignored: the interval is the gate, not a filesystem event.
+    static func dueFolder(
+        _ items: [(id: String, interval: TimeInterval?, dirty: Bool, latest: Date?, checked: Date?)],
+        now: Date
+    ) -> String? {
+        let automatic = items.compactMap { item -> (id: String, interval: TimeInterval, latest: Date?, checked: Date?)? in
+            guard let interval = item.interval else { return nil }
+            return (item.id, interval, item.latest, item.checked)
+        }
+        return nextDue(automatic, now: now)
     }
 
     private func markDirty(_ root: String) {

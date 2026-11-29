@@ -16,6 +16,7 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("CoreServices"),
+                .linkedFramework("ServiceManagement"),
             ]
         ),
     ]

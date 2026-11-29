@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.35
+
+- Chronicle opens at login and checks each automatic folder when its interval has passed, even when a change was missed.
+
 ## 1.0.34
 
 - About names Tim-the-tinkerer and links to that GitHub profile.

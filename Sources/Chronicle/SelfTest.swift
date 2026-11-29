@@ -50,7 +50,9 @@ enum SelfTest {
             testPendingStaysWhenCleanupCannotFinish,
             testVarAndPrivateVarAreTheSameFolder,
             testNestedFoldersAreBothWatched,
+            testADroppedAncestorRescansWatchedFolders,
             testEmptyCheckDoesNotBlockTheNextFolder,
+            testAQuietFolderIsStillCheckedOnItsInterval,
             testVaultWriteDoesNotPretendTheFileWasUnreadable,
             testOversizedDirectoryIsNotPublished,
             testSkippedFileDoesNotHideTheFolder,
@@ -2280,6 +2282,24 @@ enum SelfTest {
         return nil
     }
 
+    /// A coalesced event names an ancestor. That still marks the watched folder under it.
+    private static func testADroppedAncestorRescansWatchedFolders() -> String? {
+        let roots = ["/Users/Work", "/Volumes/Disk", "/UsersExtra"]
+        let quiet = FolderWatch.affectedRoots("/Users", roots: roots)
+        if !quiet.isEmpty {
+            return "watch: an ancestor without a rescan marked \(quiet)"
+        }
+        let dropped = FolderWatch.affectedRoots("/Users", roots: roots, rescan: true)
+        if dropped != ["/Users/Work"] {
+            return "watch: a dropped ancestor marked \(dropped)"
+        }
+        let child = FolderWatch.affectedRoots("/Users/Work/draft.txt", roots: roots, rescan: true)
+        if child != ["/Users/Work"] {
+            return "watch: a rescan of a file marked \(child)"
+        }
+        return nil
+    }
+
     /// An empty automatic check waits out its own interval. The next due folder still runs.
     private static func testEmptyCheckDoesNotBlockTheNextFolder() -> String? {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -2309,6 +2329,40 @@ enum SelfTest {
         )
         if open != "returned" {
             return "schedule: a folder with no empty check was skipped"
+        }
+        return nil
+    }
+
+    /// A folder the filesystem watch never marked is still checked once its interval has passed.
+    private static func testAQuietFolderIsStillCheckedOnItsInterval() -> String? {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let quarter: TimeInterval = 15 * 60
+        let old = now.addingTimeInterval(-quarter - 5)
+        let recent = now.addingTimeInterval(-30)
+        let due = AppModel.dueFolder(
+            [
+                ("quiet", quarter, false, old, nil),
+                ("hand", nil, true, old, nil),
+                ("fresh", quarter, true, recent, nil),
+            ],
+            now: now
+        )
+        if due != "quiet" {
+            return "schedule: a quiet folder past its interval was \(due ?? "skipped")"
+        }
+        let waiting = AppModel.dueFolder(
+            [("fresh", quarter, true, recent, nil)],
+            now: now
+        )
+        if waiting != nil {
+            return "schedule: a folder was checked before its interval"
+        }
+        let manual = AppModel.dueFolder(
+            [("hand", nil, true, old, nil)],
+            now: now
+        )
+        if manual != nil {
+            return "schedule: a manual folder was checked on a timer"
         }
         return nil
     }

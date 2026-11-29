@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 @main
@@ -45,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         installStatusItem()
         model.start()
         showMainWindow()
+        LoginItem.applyOnLaunch()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -176,9 +178,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         menu.addItem(.separator())
+        let login = NSMenuItem(title: "Open at Login", action: #selector(toggleOpenAtLogin(_:)), keyEquivalent: "")
+        login.target = self
+        login.state = LoginItem.wantsEnabled ? .on : .off
+        menu.addItem(login)
         let quit = NSMenuItem(title: "Quit Chronicle", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
         menu.addItem(quit)
+    }
+
+    @objc private func toggleOpenAtLogin(_ sender: Any?) {
+        LoginItem.setEnabled(!LoginItem.wantsEnabled, prompt: true)
     }
 
     @objc private func showWindow(_ sender: Any?) {
@@ -336,5 +346,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return status.canSnapshot && !model.busy
         }
         return true
+    }
+}
+
+/// Opens Chronicle at login. The choice is `chronicle.openAtLogin`. The first launch turns it on.
+enum LoginItem {
+    static let defaultsKey = "chronicle.openAtLogin"
+
+    static var wantsEnabled: Bool {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: defaultsKey) == nil { return true }
+        return defaults.bool(forKey: defaultsKey)
+    }
+
+    static func applyOnLaunch() {
+        let defaults = UserDefaults.standard
+        let first = defaults.object(forKey: defaultsKey) == nil
+        if first {
+            defaults.set(true, forKey: defaultsKey)
+        }
+        guard defaults.bool(forKey: defaultsKey) else { return }
+        setEnabled(true, prompt: first)
+    }
+
+    static func setEnabled(_ enabled: Bool, prompt: Bool) {
+        UserDefaults.standard.set(enabled, forKey: defaultsKey)
+        let service = SMAppService.mainApp
+        do {
+            if enabled {
+                if service.status != .enabled {
+                    try service.register()
+                }
+                if prompt, service.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            } else if service.status == .enabled {
+                try service.unregister()
+            }
+        } catch {
+            if enabled, prompt {
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        }
     }
 }

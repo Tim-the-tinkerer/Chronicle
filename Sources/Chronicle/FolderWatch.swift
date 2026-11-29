@@ -2,6 +2,11 @@ import CoreServices
 import Foundation
 
 /// Debounced FSEvents watch. `onChange` receives the library root that changed.
+private let droppedEventMask = FSEventStreamEventFlags(
+    kFSEventStreamEventFlagMustScanSubDirs
+        | kFSEventStreamEventFlagUserDropped
+        | kFSEventStreamEventFlagKernelDropped
+)
 final class FolderWatch {
     var onChange: ((String) -> Void)?
 
@@ -70,12 +75,17 @@ final class FolderWatch {
         )
         guard let created = FSEventStreamCreate(
             kCFAllocatorDefault,
-            { _, info, _, eventPaths, _, _ in
+            { _, info, numEvents, eventPaths, eventFlags, _ in
                 guard let info else { return }
                 let watch = Unmanaged<FolderWatch>.fromOpaque(info).takeUnretainedValue()
                 let array = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
                 guard let paths = array as? [String] else { return }
-                watch.note(paths)
+                var rescan = [Bool](repeating: false, count: paths.count)
+                let count = min(numEvents, paths.count)
+                for index in 0..<count where (eventFlags[index] & droppedEventMask) != 0 {
+                    rescan[index] = true
+                }
+                watch.note(paths, rescan: rescan)
             },
             &context,
             paths as CFArray,
@@ -92,18 +102,23 @@ final class FolderWatch {
     }
 
     /// Every watched root that contains `path`. A folder and a folder inside it can both be watched.
-    static func affectedRoots(_ path: String, roots: [String]) -> [String] {
-        roots.filter { path == $0 || path.hasPrefix($0 + "/") }
+    /// A dropped event names an ancestor. `rescan` also marks roots under that ancestor.
+    static func affectedRoots(_ path: String, roots: [String], rescan: Bool = false) -> [String] {
+        roots.filter { root in
+            if path == root || path.hasPrefix(root + "/") { return true }
+            return rescan && root.hasPrefix(path + "/")
+        }
     }
 
-    private func note(_ paths: [String]) {
+    private func note(_ paths: [String], rescan: [Bool]) {
         state.lock()
         let roots = self.roots
         state.unlock()
         var dirty = Set<String>()
-        for path in paths {
+        for (index, path) in paths.enumerated() {
             let resolved = PathGuard.canonicalLeaf(path)
-            dirty.formUnion(Self.affectedRoots(resolved, roots: roots))
+            let scan = index < rescan.count && rescan[index]
+            dirty.formUnion(Self.affectedRoots(resolved, roots: roots, rescan: scan))
         }
         for root in dirty {
             let work = DispatchWorkItem { [weak self] in

@@ -527,6 +527,25 @@ enum PathGuard {
         URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
+    /// Resolves symlinks through the last component that exists, then keeps the missing names.
+    /// A destination that has not been created yet still matches `/var` and `/private/var`.
+    static func canonicalDestination(_ path: String) -> String {
+        var url = URL(fileURLWithPath: path).standardizedFileURL
+        var missing: [String] = []
+        while url.path != "/" && !FileManager.default.fileExists(atPath: url.path) {
+            let name = url.lastPathComponent
+            if !name.isEmpty { missing.append(name) }
+            let parent = url.deletingLastPathComponent()
+            if parent.path == url.path { break }
+            url = parent
+        }
+        var resolved = canonical(url.path)
+        for name in missing.reversed() {
+            resolved = URL(fileURLWithPath: resolved).appendingPathComponent(name).standardizedFileURL.path
+        }
+        return resolved
+    }
+
     /// Resolves the parent and keeps the last name, so a symlink is not followed.
     static func canonicalLeaf(_ path: String) -> String {
         let url = URL(fileURLWithPath: path).standardizedFileURL
@@ -541,6 +560,7 @@ enum PathGuard {
     static func isInside(_ path: String, of root: String) -> Bool {
         let child = standardized(path)
         let parent = standardized(root)
+        if parent == "/" { return child.hasPrefix("/") }
         return child == parent || child.hasPrefix(parent + "/")
     }
 }
@@ -1251,8 +1271,48 @@ enum Policy {
         case "watch": return "While watching"
         case "cli": return "Command line"
         case "catchup": return "Caught up"
+        case "daily": return "Daily read"
         default: return "Manual"
         }
+    }
+}
+
+/// The last automatic check of one folder. Kept so a restart still knows it happened.
+struct FolderCheck: Codable, Equatable {
+    var at: Date
+    var nothingNew: Bool
+}
+
+/// How big a folder is, and how long its last finished walk took.
+/// A stopped walk is not recorded, so cutting one off does not make a large folder look quick.
+struct FolderPace: Codable, Equatable {
+    var logicalBytes: Int64
+    var walkSeconds: TimeInterval?
+}
+
+enum CheckLine {
+    /// A day, then the next check of that folder reads every file once.
+    static let fullReadInterval: TimeInterval = 24 * 60 * 60
+
+    /// True when this check should read file bytes instead of trusting the modification time.
+    static func wantsFullRead(last: Date?, now: Date) -> Bool {
+        guard let last else { return true }
+        return now.timeIntervalSince(last) >= fullReadInterval
+    }
+
+    /// "Checked 11:15 AM · nothing new" when the last check saved no version.
+    static func text(saved: Date?, check: FolderCheck?) -> String? {
+        guard let check, check.nothingNew else { return nil }
+        if let saved, saved >= check.at { return nil }
+        return "Checked \(TimeText.display(check.at)) · nothing new"
+    }
+
+    static func idle(saved: Date?, check: FolderCheck?, fallback: String) -> String {
+        guard let line = text(saved: saved, check: check) else { return fallback }
+        if let saved {
+            return "\(line). Saved \(TimeText.display(saved))."
+        }
+        return "\(line)."
     }
 }
 

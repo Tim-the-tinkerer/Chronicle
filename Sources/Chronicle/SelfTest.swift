@@ -18,8 +18,12 @@ enum SelfTest {
             testGarbageCollectsOrphans,
             testDamagedChunk,
             testOverwriteWaitsUntilTheRestoreSucceeds,
+            testAFailedReplaceLeavesTheFolder,
+            testALockedFileComesBackLocked,
+            testANewUnreadableFolderIsNotStoredEmpty,
             testRestoreDirectoryWritesTheFolder,
             testRefusesWatchedFolder,
+            testPutBackWritesTheFileWhereItWas,
             testRejectsPathEscape,
             testClosedEditIsVisible,
             testEmptyDirectoryTriggersWatch,
@@ -49,10 +53,16 @@ enum SelfTest {
             testDamagedSiblingIsReplaced,
             testPendingStaysWhenCleanupCannotFinish,
             testVarAndPrivateVarAreTheSameFolder,
+            testANewPathInsideTheFolderIsRefused,
+            testCatchUpWaitsUntilTheListIsPublished,
             testNestedFoldersAreBothWatched,
             testADroppedAncestorRescansWatchedFolders,
             testEmptyCheckDoesNotBlockTheNextFolder,
             testAQuietFolderIsStillCheckedOnItsInterval,
+            testALongFolderWaitsForTheSmallOnes,
+            testTheNewestHeadIsTheFolderSize,
+            testAQuietCheckSaysNothingNew,
+            testADailyReadCatchesBytesHiddenByTheModificationTime,
             testVaultWriteDoesNotPretendTheFileWasUnreadable,
             testOversizedDirectoryIsNotPublished,
             testSkippedFileDoesNotHideTheFolder,
@@ -525,6 +535,149 @@ enum SelfTest {
         }
     }
 
+    /// Replacing a folder succeeds only after the file is in place. A blocked replace
+    /// leaves the original folder beside the destination.
+    private static func testAFailedReplaceLeavesTheFolder() -> String? {
+        let root = temp("replace-dir")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        let dest = root.appendingPathComponent("note.txt")
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("saved".utf8).write(to: source.appendingPathComponent("note.txt"))
+            guard let snap = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "replace-dir: no version"
+            }
+            try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            try Data("gone".utf8).write(to: dest.appendingPathComponent("old.txt"))
+            try Vault.restoreFile(vault: vault, snapshot: snap.id, path: "note.txt", dest: dest, allowInsideSource: false)
+            if try Data(contentsOf: dest) != Data("saved".utf8) {
+                return "replace-dir: the file did not replace the folder"
+            }
+            if try leftovers(root) {
+                return "replace-dir: the old folder was left behind"
+            }
+            try FileManager.default.removeItem(at: dest)
+            try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            try Data("precious".utf8).write(to: dest.appendingPathComponent("keep-me.txt"))
+            Vault.fault = .blockingRestoredReplace
+            defer { Vault.fault = nil }
+            do {
+                try Vault.restoreFile(vault: vault, snapshot: snap.id, path: "note.txt", dest: dest, allowInsideSource: false)
+                return "replace-dir: the blocked replace succeeded"
+            } catch {
+                if !error.localizedDescription.contains("could not be put in place") {
+                    return "replace-dir: \(error.localizedDescription)"
+                }
+            }
+            let names = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            let asides = names.filter { $0.hasPrefix(".chronicle-restore-") }
+            if asides.count != 1 {
+                return "replace-dir: aside count \(asides.count)"
+            }
+            let kept = root.appendingPathComponent(asides[0]).appendingPathComponent("keep-me.txt")
+            if try Data(contentsOf: kept) != Data("precious".utf8) {
+                return "replace-dir: the original folder was deleted"
+            }
+            return nil
+        } catch {
+            return "replace-dir: \(error.localizedDescription)"
+        }
+    }
+
+    /// A file whose permissions are empty is stored that way and restored that way.
+    private static func testALockedFileComesBackLocked() -> String? {
+        let root = temp("mode")
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        let file = source.appendingPathComponent("note.txt")
+        let dest = root.appendingPathComponent("note.txt")
+        defer {
+            _ = chmod(file.path, 0o644)
+            _ = chmod(dest.path, 0o644)
+            try? FileManager.default.removeItem(at: root)
+        }
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("saved".utf8).write(to: file)
+            guard try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) != nil else {
+                return "mode: the first version was empty"
+            }
+            if chmod(file.path, 0) != 0 { return "mode: could not lock the file" }
+            guard let snap = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "mode: the locked file was not saved"
+            }
+            if snap.files.first(where: { $0.path == "note.txt" })?.mode != 0 {
+                return "mode: stored \(snap.files.first(where: { $0.path == "note.txt" })?.mode ?? 999)"
+            }
+            try Vault.restoreFile(vault: vault, snapshot: snap.id, path: "note.txt", dest: dest, allowInsideSource: false)
+            var info = stat()
+            if lstat(dest.path, &info) != 0 { return "mode: the restored file is missing" }
+            if info.st_mode & 0o777 != 0 {
+                return "mode: restored as \(info.st_mode & 0o777)"
+            }
+            if info.st_size != 5 { return "mode: size was \(info.st_size)" }
+            if chmod(dest.path, 0o644) != 0 { return "mode: could not read the restored file" }
+            if try Data(contentsOf: dest) != Data("saved".utf8) {
+                return "mode: the saved bytes were not written"
+            }
+            return nil
+        } catch {
+            return "mode: \(error.localizedDescription)"
+        }
+    }
+
+    /// A folder that has never been readable is unread. It is not saved as an empty folder.
+    /// A carried folder whose files are nested still shows a permission change.
+    private static func testANewUnreadableFolderIsNotStoredEmpty() -> String? {
+        let root = temp("new-sealed")
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        let box = source.appendingPathComponent("box")
+        let nested = source.appendingPathComponent("nested")
+        defer {
+            _ = chmod(box.path, 0o755)
+            _ = chmod(nested.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+        do {
+            try FileManager.default.createDirectory(at: box, withIntermediateDirectories: true)
+            try Data("secret".utf8).write(to: box.appendingPathComponent("a.txt"))
+            try Data("keep".utf8).write(to: source.appendingPathComponent("keep.txt"))
+            if chmod(box.path, 0) != 0 { return "new-sealed: could not hide the new folder" }
+            guard let snap = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "new-sealed: no version"
+            }
+            if snap.files.contains(where: { $0.path == "box" || $0.path.hasPrefix("box/") }) {
+                return "new-sealed: the unread folder was stored"
+            }
+            if snap.stats.unreadFiles < 1 {
+                return "new-sealed: unread \(snap.stats.unreadFiles)"
+            }
+            if !snap.files.contains(where: { $0.path == "keep.txt" }) {
+                return "new-sealed: the other file was dropped"
+            }
+            _ = chmod(box.path, 0o755)
+            try FileManager.default.createDirectory(at: nested.appendingPathComponent("inner"), withIntermediateDirectories: true)
+            try Data("deep".utf8).write(to: nested.appendingPathComponent("inner/a.txt"))
+            guard try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) != nil else {
+                return "new-sealed: the nested folder was not saved"
+            }
+            if chmod(nested.path, 0) != 0 { return "new-sealed: could not hide the nested folder" }
+            guard let changed = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "new-sealed: the permission change was not saved"
+            }
+            let rows = try Vault.listDirectory(vault, changed.id, "")
+            if rows.first(where: { $0.path == "nested" })?.change != "changed" {
+                return "new-sealed: the nested folder was \(rows.first(where: { $0.path == "nested" })?.change ?? "missing")"
+            }
+            return nil
+        } catch {
+            return "new-sealed: \(error.localizedDescription)"
+        }
+    }
+
     /// One folder from a version comes back with the files inside it, and nothing beside it.
     private static func testRestoreDirectoryWritesTheFolder() -> String? {
         let file = BrowserRow(path: "notes/page.txt", kind: "file", change: "same", size: 4, newBytes: 0, chunkCount: 1)
@@ -704,6 +857,177 @@ enum SelfTest {
             }
         } catch {
             return "refuse: \(error.localizedDescription)"
+        }
+    }
+
+    /// One file goes back to its path in the watched folder. The file there stays if the copy fails.
+    /// A whole version, and a folder, still refuse that folder.
+    private static func testPutBackWritesTheFileWhereItWas() -> String? {
+        let root = temp("put-back")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        let outside = root.appendingPathComponent("outside")
+        do {
+            try FileManager.default.createDirectory(at: source.appendingPathComponent("notes"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+            try Data("saved".utf8).write(to: source.appendingPathComponent("note.txt"))
+            try Data("page".utf8).write(to: source.appendingPathComponent("notes/page.txt"))
+            try Data("keep".utf8).write(to: source.appendingPathComponent("keep.txt"))
+            try Data("aaa".utf8).write(to: source.appendingPathComponent("a.txt"))
+            try Data("outside".utf8).write(to: outside.appendingPathComponent("page.txt"))
+            try FileManager.default.createSymbolicLink(
+                atPath: source.appendingPathComponent("alias").path,
+                withDestinationPath: "note.txt"
+            )
+            guard let snap = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "putback: no version"
+            }
+            try Data("now".utf8).write(to: source.appendingPathComponent("note.txt"))
+            try Vault.putBack(vault: vault, snapshot: snap.id, path: "note.txt", source: source)
+            if try Data(contentsOf: source.appendingPathComponent("note.txt")) != Data("saved".utf8) {
+                return "putback: the saved bytes were not written"
+            }
+            if try Data(contentsOf: source.appendingPathComponent("keep.txt")) != Data("keep".utf8) {
+                return "putback: another file was changed"
+            }
+            if try leftovers(source) { return "putback: a temporary file was left behind" }
+            try FileManager.default.removeItem(at: source.appendingPathComponent("notes"))
+            try Vault.putBack(vault: vault, snapshot: snap.id, path: "notes/page.txt", source: source)
+            if try Data(contentsOf: source.appendingPathComponent("notes/page.txt")) != Data("page".utf8) {
+                return "putback: a missing file was not put back"
+            }
+            try FileManager.default.removeItem(at: source.appendingPathComponent("notes"))
+            try Data("blocker".utf8).write(to: source.appendingPathComponent("notes"))
+            do {
+                try Vault.putBack(vault: vault, snapshot: snap.id, path: "notes/page.txt", source: source)
+                return "putback: a blocking file was replaced"
+            } catch {
+                if error.localizedDescription != "A file is where a folder should be." {
+                    return "putback: blocker said \(error.localizedDescription)"
+                }
+            }
+            if try Data(contentsOf: source.appendingPathComponent("notes")) != Data("blocker".utf8) {
+                return "putback: the blocking file was changed"
+            }
+            try FileManager.default.removeItem(at: source.appendingPathComponent("notes"))
+            try FileManager.default.createSymbolicLink(atPath: source.appendingPathComponent("notes").path, withDestinationPath: outside.path)
+            do {
+                try Vault.putBack(vault: vault, snapshot: snap.id, path: "notes/page.txt", source: source)
+                return "putback: a symlink was followed"
+            } catch {
+                if error.localizedDescription != "Refusing a path that leaves the folder." {
+                    return "putback: symlink said \(error.localizedDescription)"
+                }
+            }
+            if try Data(contentsOf: outside.appendingPathComponent("page.txt")) != Data("outside".utf8) {
+                return "putback: the link target was written"
+            }
+            try FileManager.default.removeItem(at: source.appendingPathComponent("notes"))
+            try FileManager.default.removeItem(at: source.appendingPathComponent("a.txt"))
+            try FileManager.default.createDirectory(at: source.appendingPathComponent("a.txt"), withIntermediateDirectories: true)
+            try Data("inside".utf8).write(to: source.appendingPathComponent("a.txt/keep.txt"))
+            do {
+                try Vault.putBack(vault: vault, snapshot: snap.id, path: "a.txt", source: source)
+                return "putback: a folder was replaced with a file"
+            } catch {
+                if error.localizedDescription != "A folder is where that file should be." {
+                    return "putback: folder said \(error.localizedDescription)"
+                }
+            }
+            if try Data(contentsOf: source.appendingPathComponent("a.txt/keep.txt")) != Data("inside".utf8) {
+                return "putback: the folder in the way was changed"
+            }
+            try FileManager.default.removeItem(at: source.appendingPathComponent("alias"))
+            try Data("was a file".utf8).write(to: source.appendingPathComponent("alias"))
+            try Vault.putBack(vault: vault, snapshot: snap.id, path: "alias", source: source)
+            if try FileManager.default.destinationOfSymbolicLink(atPath: source.appendingPathComponent("alias").path) != "note.txt" {
+                return "putback: the link was not put back"
+            }
+            try Data("now".utf8).write(to: source.appendingPathComponent("note.txt"))
+            guard let hash = snap.files.first(where: { $0.path == "note.txt" })?.chunks.first else {
+                return "putback: no chunk"
+            }
+            let chunk = chunkFile(vault, hash)
+            var raw = try Data(contentsOf: chunk)
+            raw[raw.count - 1] ^= 0xFF
+            try raw.write(to: chunk)
+            do {
+                try Vault.putBack(vault: vault, snapshot: snap.id, path: "note.txt", source: source)
+                return "putback: a damaged chunk replaced the file"
+            } catch {
+                if !error.localizedDescription.hasPrefix("Damaged chunk") {
+                    return "putback: damage said \(error.localizedDescription)"
+                }
+            }
+            if try Data(contentsOf: source.appendingPathComponent("note.txt")) != Data("now".utf8) {
+                return "putback: the original file was lost"
+            }
+            if try leftovers(source) { return "putback: a failed copy was left behind" }
+            do {
+                try Vault.restore(vault: vault, snapshot: snap.id, dest: source, allowInsideSource: false)
+                return "putback: a whole version wrote into the watched folder"
+            } catch {
+                if error.localizedDescription != "Chronicle will not write into the watched folder. Choose another place." {
+                    return "putback: version said \(error.localizedDescription)"
+                }
+            }
+            do {
+                try Vault.restoreDirectory(vault: vault, snapshot: snap.id, path: "notes", dest: source.appendingPathComponent("notes"), allowInsideSource: false)
+                return "putback: a folder wrote into the watched folder"
+            } catch {
+                if error.localizedDescription != "Chronicle will not write into the watched folder. Choose another place." {
+                    return "putback: folder restore said \(error.localizedDescription)"
+                }
+            }
+            do {
+                try Vault.restoreFile(
+                    vault: vault,
+                    snapshot: snap.id,
+                    path: "keep.txt",
+                    dest: source.appendingPathComponent("keep.txt"),
+                    allowInsideSource: false
+                )
+                return "putback: restore file wrote into the watched folder"
+            } catch {
+                if error.localizedDescription != "Chronicle will not write into the watched folder. Choose another place." {
+                    return "putback: file restore said \(error.localizedDescription)"
+                }
+            }
+            if try Data(contentsOf: source.appendingPathComponent("keep.txt")) != Data("keep".utf8) {
+                return "putback: a refused restore changed another file"
+            }
+            if try Data(contentsOf: source.appendingPathComponent("note.txt")) != Data("now".utf8) {
+                return "putback: a refused restore changed the file"
+            }
+            do {
+                try Vault.putBack(vault: vault, snapshot: snap.id, path: "notes", source: source)
+                return "putback: a folder was put back"
+            } catch {
+                if error.localizedDescription != "Choose a file to restore." {
+                    return "putback: directory said \(error.localizedDescription)"
+                }
+            }
+            do {
+                try Vault.putBack(vault: vault, snapshot: snap.id, path: "../escape.txt", source: source)
+                return "putback: a path left the folder"
+            } catch {
+                if error.localizedDescription != "Refusing a path that leaves the folder." {
+                    return "putback: escape said \(error.localizedDescription)"
+                }
+            }
+            let gone = root.appendingPathComponent("gone")
+            do {
+                try Vault.putBack(vault: vault, snapshot: snap.id, path: "keep.txt", source: gone)
+                return "putback: a missing folder was created"
+            } catch {
+                if error.localizedDescription != "The folder is missing." {
+                    return "putback: missing said \(error.localizedDescription)"
+                }
+            }
+            return nil
+        } catch {
+            return "putback: \(error.localizedDescription)"
         }
     }
 
@@ -2264,6 +2588,92 @@ enum SelfTest {
         return nil
     }
 
+    /// A restore path that does not exist yet still counts as inside the watched folder
+    /// when its spelling is `/private` and the folder's spelling is `/var` or `/tmp`.
+    private static func testANewPathInsideTheFolderIsRefused() -> String? {
+        if !PathGuard.isInside("/Users/tim/out", of: "/") {
+            return "guard: / did not contain a child"
+        }
+        if PathGuard.isInside("/Users/tim/folder2", of: "/Users/tim/folder") {
+            return "guard: a neighbor was inside"
+        }
+        let name = "chronicle-guard-\(UUID().uuidString)"
+        let source = URL(fileURLWithPath: "/tmp/\(name)", isDirectory: true)
+        let vault = URL(fileURLWithPath: "/tmp/\(name).chronicle", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: vault)
+        }
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("safe".utf8).write(to: source.appendingPathComponent("a.txt"))
+            guard let snap = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "guard: no version"
+            }
+            let spelled = PathGuard.canonicalDestination("/private/tmp/\(name)/Restored")
+            if spelled != "/tmp/\(name)/Restored" {
+                return "guard: \(spelled) did not match /tmp/\(name)/Restored"
+            }
+            let dest = URL(fileURLWithPath: "/private/tmp/\(name)/Restored", isDirectory: true)
+            do {
+                try Vault.restore(vault: vault, snapshot: snap.id, dest: dest, allowInsideSource: false)
+                return "guard: restore wrote into the watched folder"
+            } catch {
+                if error.localizedDescription != "Chronicle will not write into the watched folder. Choose another place." {
+                    return "guard: \(error.localizedDescription)"
+                }
+            }
+            if FileManager.default.fileExists(atPath: dest.path) {
+                return "guard: the refused folder was created"
+            }
+            let insideVault = URL(fileURLWithPath: "/private/tmp/\(name).chronicle/out", isDirectory: true)
+            do {
+                try Vault.restore(vault: vault, snapshot: snap.id, dest: insideVault, allowInsideSource: true)
+                return "guard: restore wrote into the history"
+            } catch {
+                if error.localizedDescription != "Choose a destination outside the history." {
+                    return "guard: history \(error.localizedDescription)"
+                }
+            }
+            return nil
+        } catch {
+            return "guard: \(error.localizedDescription)"
+        }
+    }
+
+    /// The launch list is not finished until it is published. A job already running does not drop it.
+    /// Stop during the pace read does not let that list start later.
+    private static func testCatchUpWaitsUntilTheListIsPublished() -> String? {
+        var pass = CatchUpPass()
+        pass.begin()
+        if pass.take(working: false) != nil || !pass.active {
+            return "catchup: an unpublished list ended the pass"
+        }
+        pass.forget("gone", working: false)
+        if !pass.active {
+            return "catchup: removing a folder before the list ended the pass"
+        }
+        pass.publish(["short", "long"])
+        if pass.take(working: true) != nil || !pass.active {
+            return "catchup: a busy job ended the pass"
+        }
+        if pass.take(working: false) != "short" {
+            return "catchup: the first folder was not \(pass.queue)"
+        }
+        pass.forget("long", working: false)
+        if pass.active {
+            return "catchup: the last waiting folder did not end the pass"
+        }
+        var stopped = CatchUpPass()
+        stopped.begin()
+        stopped.cancel()
+        stopped.publish(["short"])
+        if stopped.active || stopped.take(working: false) != nil {
+            return "catchup: stop started the pass again"
+        }
+        return nil
+    }
+
     /// A folder watched inside another folder both hear a change in the inner one.
     private static func testNestedFoldersAreBothWatched() -> String? {
         let roots = ["/Work", "/Work/Notes", "/Work2"]
@@ -2365,6 +2775,218 @@ enum SelfTest {
             return "schedule: a manual folder was checked on a timer"
         }
         return nil
+    }
+
+    /// A long folder waits behind shorter folders that are due. Its own interval still applies.
+    /// Duration wins once a walk has finished. Before that, 20 GiB is enough to wait.
+    private static func testALongFolderWaitsForTheSmallOnes() -> String? {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let quarter: TimeInterval = 15 * 60
+        let old = now.addingTimeInterval(-quarter - 5)
+        let recent = now.addingTimeInterval(-30)
+        let gib = Int64(1024 * 1024 * 1024)
+        if !AppModel.isLongFolder(logicalBytes: 41 * gib, walkSeconds: nil) {
+            return "pace: a 41 GiB folder with no timed walk was short"
+        }
+        if AppModel.isLongFolder(logicalBytes: 9 * gib, walkSeconds: nil) {
+            return "pace: a 9 GiB folder was long"
+        }
+        let mark = Int64(20) * gib
+        if !AppModel.isLongFolder(logicalBytes: mark, walkSeconds: nil) {
+            return "pace: 20 GiB was short"
+        }
+        if AppModel.isLongFolder(logicalBytes: mark - 1, walkSeconds: nil) {
+            return "pace: just under 20 GiB was long"
+        }
+        if AppModel.isLongFolder(logicalBytes: 41 * gib, walkSeconds: 10) {
+            return "pace: a fast walk of a large folder stayed long"
+        }
+        if !AppModel.isLongFolder(logicalBytes: gib, walkSeconds: 130) {
+            return "pace: a slow walk of a small folder stayed short"
+        }
+        if !AppModel.isLongFolder(logicalBytes: 0, walkSeconds: 120) {
+            return "pace: a two-minute walk was short"
+        }
+        if AppModel.isLongFolder(logicalBytes: 41 * gib, walkSeconds: 119) {
+            return "pace: a walk under two minutes stayed long"
+        }
+        let ordered = AppModel.orderFolders(["small", "long", "other", "nas"], long: ["long", "nas"])
+        if ordered != ["small", "other", "long", "nas"] {
+            return "pace: order was \(ordered)"
+        }
+        let both = AppModel.nextDue(
+            [
+                ("nas", quarter, old, nil),
+                ("small", quarter, old, nil),
+            ],
+            now: now,
+            long: ["nas"]
+        )
+        if both != "small" {
+            return "pace: a long folder ran ahead of a small one (\(both ?? "nothing"))"
+        }
+        let only = AppModel.nextDue(
+            [("nas", quarter, old, nil)],
+            now: now,
+            long: ["nas"]
+        )
+        if only != "nas" {
+            return "pace: a long folder that was the only one due was \(only ?? "skipped")"
+        }
+        let waiting = AppModel.nextDue(
+            [("nas", quarter, old, recent)],
+            now: now,
+            long: ["nas"]
+        )
+        if waiting != nil {
+            return "pace: a long folder checked 30 seconds ago was due"
+        }
+        let after = AppModel.nextDue(
+            [
+                ("small", quarter, old, recent),
+                ("nas", quarter, old, nil),
+            ],
+            now: now,
+            long: ["nas"]
+        )
+        if after != "nas" {
+            return "pace: a long folder waited for a small folder that was not due (\(after ?? "nothing"))"
+        }
+        let through = AppModel.dueFolder(
+            [
+                ("nas", quarter, true, old, nil),
+                ("quiet", quarter, false, old, nil),
+                ("hand", nil, true, old, nil),
+            ],
+            now: now,
+            long: ["nas"]
+        )
+        if through != "quiet" {
+            return "pace: a due small folder was \(through ?? "skipped")"
+        }
+        return nil
+    }
+
+    /// The folder size comes from the newest head only. A later junk name is not that head.
+    private static func testTheNewestHeadIsTheFolderSize() -> String? {
+        let root = temp("pace-head")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let snaps = root.appendingPathComponent("snapshots")
+        do {
+            try FileManager.default.createDirectory(at: snaps, withIntermediateDirectories: true)
+            func head(_ id: String, bytes: Int64) -> SnapshotHead {
+                var stats = SnapshotStats()
+                stats.logicalBytes = bytes
+                return SnapshotHead(
+                    format: AppInfo.format,
+                    id: id,
+                    parent: nil,
+                    created: "2026-01-01T00:00:00Z",
+                    label: "",
+                    reason: "manual",
+                    source: "/tmp",
+                    stats: stats
+                )
+            }
+            let older = "20260101-000000-aaaaaaaa"
+            let newer = "20260101-000001-bbbbbbbb"
+            try JSONFile.write(head(older, bytes: 10), to: snaps.appendingPathComponent(older + ".head.json"), pretty: true)
+            try JSONFile.write(head(newer, bytes: 41_000_000_000), to: snaps.appendingPathComponent(newer + ".head.json"), pretty: true)
+            try Data("{}".utf8).write(to: snaps.appendingPathComponent("not-a-snapshot.head.json"))
+            try Data("{}".utf8).write(to: snaps.appendingPathComponent(newer + ".head.json.partial"))
+            if Vault.latestLogicalBytes(root.appendingPathComponent("missing")) != nil {
+                return "pace: a missing history had a size"
+            }
+            let before = Vault.headFileReadCount()
+            let bytes = Vault.latestLogicalBytes(root)
+            if bytes != 41_000_000_000 {
+                return "pace: newest head was \(bytes ?? -1)"
+            }
+            if Vault.headFileReadCount() != before + 1 {
+                return "pace: read \(Vault.headFileReadCount() - before) heads"
+            }
+        } catch {
+            return "pace: \(error.localizedDescription)"
+        }
+        return nil
+    }
+
+    /// An empty check is visible. A newer version, or a check that saved one, is not called nothing new.
+    private static func testAQuietCheckSaysNothingNew() -> String? {
+        let checked = Date(timeIntervalSince1970: 1_800_000_000)
+        let saved = checked.addingTimeInterval(-86_400)
+        let quiet = FolderCheck(at: checked, nothingNew: true)
+        let line = CheckLine.text(saved: saved, check: quiet)
+        let expected = "Checked \(TimeText.display(checked)) · nothing new"
+        if line != expected {
+            return "check: a quiet folder said \(line ?? "nothing")"
+        }
+        let idle = CheckLine.idle(saved: saved, check: quiet, fallback: "Watching.")
+        if idle != "\(expected). Saved \(TimeText.display(saved))." {
+            return "check: the saved time was \(idle)"
+        }
+        if CheckLine.text(saved: checked, check: quiet) != nil {
+            return "check: a newer version still looked unchecked"
+        }
+        let kept = FolderCheck(at: checked, nothingNew: false)
+        if CheckLine.text(saved: saved, check: kept) != nil {
+            return "check: a saved version said nothing new"
+        }
+        let now = checked
+        if !CheckLine.wantsFullRead(last: nil, now: now) {
+            return "daily: the first check stayed a fast read"
+        }
+        if CheckLine.wantsFullRead(last: now.addingTimeInterval(-23 * 60 * 60), now: now) {
+            return "daily: a same-day check read every file again"
+        }
+        if !CheckLine.wantsFullRead(last: now.addingTimeInterval(-(24 * 60 * 60 + 5)), now: now) {
+            return "daily: a day-old check stayed a fast read"
+        }
+        return nil
+    }
+
+    /// Same size and the old modification time hide new bytes from the 15-minute check.
+    /// The daily read stores them, and a second daily read with nothing new does not.
+    private static func testADailyReadCatchesBytesHiddenByTheModificationTime() -> String? {
+        let root = temp("daily-read")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            let file = source.appendingPathComponent("note.txt")
+            try Data("one".utf8).write(to: file)
+            guard let first = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "daily: no first version"
+            }
+            guard let stamp = mtime(file) else { return "daily: no mtime" }
+            try Data("two".utf8).write(to: file)
+            if !setMtime(file, stamp) { return "daily: could not put the mtime back" }
+            if try Vault.snapshot(source: source, vault: vault, label: "", reason: "watch", verify: false) != nil {
+                return "daily: a fast check stored bytes it did not read"
+            }
+            guard let found = try Vault.snapshot(source: source, vault: vault, label: "", reason: "daily", verify: true) else {
+                return "daily: a full read missed bytes with the old modification time"
+            }
+            let oldChunks = first.files.first { $0.path == "note.txt" }?.chunks
+            if found.files.first(where: { $0.path == "note.txt" })?.chunks == oldChunks {
+                return "daily: the full read reused the old chunks"
+            }
+            let dest = root.appendingPathComponent("out.txt")
+            try Vault.restoreFile(vault: vault, snapshot: found.id, path: "note.txt", dest: dest, allowInsideSource: false)
+            if try Data(contentsOf: dest) != Data("two".utf8) {
+                return "daily: the restored file was not the new bytes"
+            }
+            if try Vault.snapshot(source: source, vault: vault, label: "", reason: "daily", verify: true) != nil {
+                return "daily: a second full read stored a version with nothing new"
+            }
+            if Policy.reason("daily") != "Daily read" {
+                return "daily: the version label was \(Policy.reason("daily"))"
+            }
+            return nil
+        } catch {
+            return "daily: \(error.localizedDescription)"
+        }
     }
 
     /// A chunk that cannot be stored aborts the version. The previous version stays.

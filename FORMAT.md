@@ -147,4 +147,4 @@ The chunk ends on the byte that makes the length equal `max`, or makes the lengt
 
 Restore creates the destination, writes files from their chunks, recreates symlinks, then applies directory modes and modification times from the deepest directory upward. It refuses a relative path that leaves the destination, and it refuses to follow a symlink while creating destination directories. It does not delete extra files already in the destination.
 
-The app refuses a destination inside the watched folder and inside the vault. The command line flag `--into-source` is the opt-in for writing inside the watched folder.
+The app refuses a destination inside the watched folder and inside the vault. Put Back is the exception for one file: it writes that file to its own path in the watched folder and replaces it only after the copy is complete. A whole version or a folder is still written somewhere else. The command line flag `--into-source` is the opt-in for a restore that writes inside the watched folder.

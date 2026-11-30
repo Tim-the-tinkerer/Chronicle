@@ -402,6 +402,8 @@ enum Vault {
         case copyingHistory
         /// Removes one copied version before the check, so the copy can look intact and still disagree.
         case droppingCopiedVersion
+        /// After a destination folder is moved aside, a folder occupies that name so the replace cannot finish.
+        case blockingRestoredReplace
     }
 
     static var fault: SnapshotFault?
@@ -633,6 +635,23 @@ enum Vault {
     static func latestDate(_ vault: URL) -> Date? {
         guard let iso = try? listHeads(vault).first?.created else { return nil }
         return TimeText.parse(iso)
+    }
+
+    /// Logical size of the newest version, from that one head file.
+    /// Snapshot ids sort by time, so the greatest name is the newest. This does not list the history.
+    static func latestLogicalBytes(_ vault: URL) -> Int64? {
+        let directory = vault.appendingPathComponent("snapshots")
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
+            return nil
+        }
+        let heads = names.compactMap { name -> String? in
+            guard name.hasSuffix(".head.json"), !name.contains(".partial") else { return nil }
+            let id = String(name.dropLast(".head.json".count))
+            guard SnapshotID.valid(id) else { return nil }
+            return name
+        }
+        guard let newest = heads.max() else { return nil }
+        return readHeadFile(directory.appendingPathComponent(newest))?.stats.logicalBytes
     }
 
     static func load(_ vault: URL, _ id: String) throws -> Snapshot {
@@ -875,7 +894,7 @@ enum Vault {
         for entry in directories {
             let url = try destinationURL(destination, entry.path)
             try prepareDirectory(url, root: destination)
-            if entry.mode != 0 { chmod(url.path, mode_t(entry.mode)) }
+            chmod(url.path, mode_t(entry.mode))
             if entry.mtimeNS != 0 { applyMtime(url.path, entry.mtimeNS) }
         }
     }
@@ -898,6 +917,48 @@ enum Vault {
             try writeFile(destination, entry: entry, store: store)
         }
         if entry.mtimeNS != 0 { applyMtime(destination.path, entry.mtimeNS) }
+    }
+
+    /// Writes one file back to its path in the watched folder.
+    /// The saved copy is finished before the file there is replaced. A folder is not put back here.
+    @discardableResult
+    static func putBack(vault: URL, snapshot id: String, path: String, source: URL) throws -> URL {
+        guard RelPath.isSafe(path) else {
+            throw ChronicleError.fail("Refusing a path that leaves the folder.")
+        }
+        let snap = try load(vault, id)
+        guard let entry = snap.files.first(where: { $0.path == path }) else {
+            throw ChronicleError.fail("That file is not in this version.")
+        }
+        if entry.kind != "file" && entry.kind != "link" {
+            throw ChronicleError.fail("Choose a file to restore.")
+        }
+        let root = source.standardizedFileURL
+        guard FileManager.default.fileExists(atPath: root.path) else {
+            throw ChronicleError.fail("The folder is missing.")
+        }
+        let destination = try destinationURL(root, path)
+        let destPath = PathGuard.canonicalLeaf(destination.path)
+        let sourcePath = PathGuard.canonical(root.path)
+        let vaultPath = PathGuard.canonical(vault.path)
+        guard PathGuard.isInside(destPath, of: sourcePath) else {
+            throw ChronicleError.fail("Refusing a path that leaves the folder.")
+        }
+        if PathGuard.isInside(destPath, of: vaultPath) {
+            throw ChronicleError.fail("Choose a destination outside the history.")
+        }
+        try preparePutBackParents(destination.deletingLastPathComponent(), root: root)
+        if lstatInfo(destination.path)?.kind == "dir" {
+            throw ChronicleError.fail("A folder is where that file should be.")
+        }
+        let store = ChunkStore(root: vault)
+        if entry.kind == "link" {
+            try writeLink(destination, target: entry.target ?? "", name: entry.path)
+        } else {
+            try writeFile(destination, entry: entry, store: store)
+        }
+        if entry.mtimeNS != 0 { applyMtime(destination.path, entry.mtimeNS) }
+        return destination
     }
 
     /// Writes one recorded folder and everything stored inside it. `dest` is that folder.
@@ -936,7 +997,7 @@ enum Vault {
             if !relative.isEmpty {
                 try prepareDirectory(url, root: destination)
             }
-            if entry.mode != 0 { chmod(url.path, mode_t(entry.mode)) }
+            chmod(url.path, mode_t(entry.mode))
             if entry.mtimeNS != 0 { applyMtime(url.path, entry.mtimeNS) }
         }
     }
@@ -2077,7 +2138,7 @@ enum Vault {
         let parent = cheapParent(vault, of: stored)
         let comparable = parent.comparable
         let access = try accessForDirectory(vault, root: root, directory: directory, skipped: stored.skipped)
-        guard let currentHash = directoryHash(vault, root: root, path: directory) else {
+        guard let currentHash = try directoryHash(vault, root: root, path: directory) else {
             guard comparable else { return [] }
             let gone = try removedDirectory(vault, directory: directory, parent: parent)
             return FileTree.sorted(gone)
@@ -2297,13 +2358,14 @@ enum Vault {
     }
 
     /// The directory record for `path`. An empty path is the root. A missing name is nil.
-    private static func directoryHash(_ vault: URL, root: String, path: String) -> String? {
+    /// A record that cannot be read throws. It is not treated as an empty parent.
+    private static func directoryHash(_ vault: URL, root: String, path: String) throws -> String? {
         guard Digest.isHash(root) else { return nil }
         if path.isEmpty { return root }
         var hash = root
         for part in path.split(separator: "/").map(String.init) {
-            guard let nodes = try? readNodes(vault, hash),
-                  let node = nodes.first(where: { $0.name == part }),
+            let nodes = try readNodes(vault, hash)
+            guard let node = nodes.first(where: { $0.name == part }),
                   node.kind == "dir",
                   let child = node.tree,
                   Digest.isHash(child) else { return nil }
@@ -2360,7 +2422,7 @@ enum Vault {
         comparable: Bool
     ) throws -> [String: TreeNode] {
         guard comparable else { return [:] }
-        if let root = parent.root, let hash = directoryHash(vault, root: root, path: directory) {
+        if let root = parent.root, let hash = try directoryHash(vault, root: root, path: directory) {
             var map: [String: TreeNode] = [:]
             for node in try readNodes(vault, hash) where map[node.name] == nil {
                 map[node.name] = node
@@ -2382,7 +2444,7 @@ enum Vault {
         directory: String,
         parent: CheapParent
     ) throws -> [BrowserRow] {
-        if let root = parent.root, let hash = directoryHash(vault, root: root, path: directory) {
+        if let root = parent.root, let hash = try directoryHash(vault, root: root, path: directory) {
             return try removedRows(prefix: directory, nodes: readNodes(vault, hash))
         }
         guard let entries = parent.entries else { return [] }
@@ -2458,7 +2520,7 @@ enum Vault {
             if node.kind == "dir" {
                 let hasFiles: Bool
                 if carried.contains(path), let child = node.tree {
-                    hasFiles = (try? readNodes(vault, child))?.contains { $0.kind == "file" || $0.kind == "link" } ?? true
+                    hasFiles = subtreeHasFile(vault, child)
                 } else {
                     hasFiles = true
                 }
@@ -2638,6 +2700,25 @@ enum Vault {
             }
         }
         return hasFiles
+    }
+
+    /// True when a carried folder holds a file or link somewhere under it.
+    /// A record that cannot be read counts as having files, so a mode change is not hidden.
+    private static func subtreeHasFile(_ vault: URL, _ root: String) -> Bool {
+        var pending: [(String, Set<String>)] = [(root, [])]
+        while let next = pending.popLast() {
+            if next.1.contains(next.0) { return true }
+            guard let nodes = try? readNodes(vault, next.0) else { return true }
+            var chain = next.1
+            chain.insert(next.0)
+            for node in nodes {
+                if node.kind == "file" || node.kind == "link" { return true }
+                if node.kind == "dir", let child = node.tree {
+                    pending.append((child, chain))
+                }
+            }
+        }
+        return false
     }
 
     private static func directoryChange(
@@ -3050,20 +3131,24 @@ enum Vault {
             try Vault.stopIfCancelled(isCancelled)
         }
 
-        /// The folder could not be listed. Keep its previous contents and the current mode.
+        /// The folder could not be listed. A directory already stored keeps its record.
+        /// A file or link keeps its previous record. A new folder is unread, not an empty one.
         func seal(name: String, relative: String, info: StatInfo, prior: Prior?, build: DirBuild) throws {
-            let child: String
             if let prior, prior.kind == "dir" {
-                child = try reusedHash(prior, relative)
+                let child = try reusedHash(prior, relative)
                 try countCarried(prior, relative)
-            } else {
-                child = try emptyHash()
+                appendDir(name: name, info: info, tree: child, build: build)
+                stats.dirCount += 1
+                classify(kind: "dir", mode: info.mode, size: 0, chunks: [], target: nil, prior: prior)
+                build.names.insert(name)
+                noteSkip(relative, stored: true, covered: false)
+                return
             }
-            appendDir(name: name, info: info, tree: child, build: build)
-            stats.dirCount += 1
-            classify(kind: "dir", mode: info.mode, size: 0, chunks: [], target: nil, prior: prior)
-            build.names.insert(name)
-            noteSkip(relative, stored: true, covered: false)
+            if let prior {
+                try adopt(name: name, relative: relative, prior: prior, build: build)
+                return
+            }
+            noteSkip(relative, stored: false, covered: false)
         }
 
         /// A path that could not be read keeps the previous record when there is one.
@@ -3348,9 +3433,9 @@ enum Vault {
     }
 
     private static func guardDestination(_ dest: URL, source: String, vault: URL, allowInsideSource: Bool) throws {
-        let destPath = dest.resolvingSymlinksInPath().path
-        let sourcePath = URL(fileURLWithPath: source).resolvingSymlinksInPath().path
-        let vaultPath = vault.resolvingSymlinksInPath().path
+        let destPath = PathGuard.canonicalDestination(dest.path)
+        let sourcePath = PathGuard.canonicalDestination(source)
+        let vaultPath = PathGuard.canonicalDestination(vault.path)
         if !allowInsideSource && PathGuard.isInside(destPath, of: sourcePath) {
             throw ChronicleError.fail("Chronicle will not write into the watched folder. Choose another place.")
         }
@@ -3370,6 +3455,32 @@ enum Vault {
             throw ChronicleError.fail("Refusing a path that leaves the folder.")
         }
         return url
+    }
+
+    /// Creates missing parent folders for Put Back. A file or a symlink in the way is left as it is.
+    private static func preparePutBackParents(_ dir: URL, root: URL) throws {
+        let rootPath = root.standardizedFileURL.path
+        let dirPath = dir.standardizedFileURL.path
+        guard dirPath == rootPath || dirPath.hasPrefix(rootPath + "/") else {
+            throw ChronicleError.fail("Refusing to write outside the destination.")
+        }
+        if dirPath == rootPath { return }
+        let relative = String(dirPath.dropFirst(rootPath.count + 1))
+        var built = rootPath
+        for part in relative.split(separator: "/") {
+            built += "/" + part
+            var info = stat()
+            if lstat(built, &info) == 0 {
+                if info.st_mode & S_IFMT == S_IFLNK {
+                    throw ChronicleError.fail("Refusing to follow a symlink in the destination.")
+                }
+                if info.st_mode & S_IFMT != S_IFDIR {
+                    throw ChronicleError.fail("A file is where a folder should be.")
+                }
+            } else {
+                try FileManager.default.createDirectory(atPath: built, withIntermediateDirectories: false)
+            }
+        }
     }
 
     private static func prepareDirectory(_ dir: URL, root: URL) throws {
@@ -3423,6 +3534,15 @@ enum Vault {
                 try handle.write(contentsOf: data)
                 written += data.count
             }
+            // The bytes are durable before the original name is replaced. Sync while
+            // the copy is still open: a mode of 000 cannot be opened again.
+            let fd = handle.fileDescriptor
+            if fsync(fd) != 0 {
+                throw ChronicleError.fail("\(entry.path) could not be put in place (\(String(cString: strerror(errno)))).")
+            }
+            if fcntl(fd, F_FULLFSYNC) != 0 {
+                throw ChronicleError.fail("\(entry.path) could not be put in place (\(String(cString: strerror(errno)))).")
+            }
             try handle.close()
             if Int64(written) != entry.size {
                 throw ChronicleError.fail("\(entry.path) did not restore to its recorded size.")
@@ -3431,7 +3551,7 @@ enum Vault {
             try? handle.close()
             throw error
         }
-        chmod(partial.path, mode_t(entry.mode == 0 ? 0o644 : entry.mode))
+        chmod(partial.path, mode_t(entry.mode))
         try commitRestore(partial, replacing: url, name: entry.path)
         published = true
     }
@@ -3463,15 +3583,22 @@ enum Vault {
         if info.st_mode & S_IFMT == S_IFDIR {
             let aside = temporaryRestore(dest)
             try renameItem(dest, to: aside, name: name)
+            if consumeFault(.blockingRestoredReplace) {
+                // The name is taken again, so neither rename can finish.
+                try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: false)
+                let blocker = dest.appendingPathComponent("blocker")
+                FileManager.default.createFile(atPath: blocker.path, contents: Data("x".utf8))
+            }
             do {
                 try renameItem(partial, to: dest, name: name)
             } catch {
+                // Put the original folder back. If that rename cannot, the folder is
+                // still at `aside`. Removing it would delete the only remaining copy.
                 _ = aside.path.withCString { source in
                     dest.path.withCString { target in
                         rename(source, target)
                     }
                 }
-                try? FileManager.default.removeItem(at: aside)
                 throw error
             }
             try? FileManager.default.removeItem(at: aside)

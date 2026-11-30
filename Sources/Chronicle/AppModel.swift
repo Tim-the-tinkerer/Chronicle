@@ -26,6 +26,50 @@ private final class SnapshotCancel: @unchecked Sendable {
     }
 }
 
+/// Launch catch-up. The folder list is published after the pace read.
+/// An empty list before that is not the end of the pass, and a job already running
+/// does not throw the list away.
+struct CatchUpPass {
+    var active = false
+    var ready = false
+    var queue: [String] = []
+
+    mutating func begin() {
+        active = true
+        ready = false
+        queue.removeAll()
+    }
+
+    mutating func cancel() {
+        queue.removeAll()
+        active = false
+    }
+
+    mutating func publish(_ ids: [String]) {
+        guard active else { return }
+        ready = true
+        queue.append(contentsOf: ids)
+    }
+
+    /// The next folder, once the list is published and no job is running.
+    /// Nil while the list is still unpublished, or while a job is running, leaves the pass active.
+    mutating func take(working: Bool) -> String? {
+        guard ready, !working else { return nil }
+        if queue.isEmpty {
+            active = false
+            return nil
+        }
+        return queue.removeFirst()
+    }
+
+    mutating func forget(_ id: String, working: Bool) {
+        queue.removeAll { $0 == id }
+        if ready, queue.isEmpty, !working {
+            active = false
+        }
+    }
+}
+
 final class AppModel: ObservableObject {
     @Published var libraries: [Library] = []
     @Published var selection: String?
@@ -60,6 +104,8 @@ final class AppModel: ObservableObject {
     @Published var selectedIsDirty = false
     @Published var thinningLog = ThinningLog.empty
     @Published var thinningReadable = true
+    /// Last finished check for each folder. An empty check is how a quiet folder stops looking stuck.
+    @Published var folderChecks: [String: FolderCheck] = [:]
 
     private let work = DispatchQueue(label: "com.tim.chronicle.work", qos: .userInitiated)
     /// Version browsing stays off the snapshot queue, so a launch check does not hold the file list.
@@ -78,9 +124,13 @@ final class AppModel: ObservableObject {
     private var savedAt: [String: Date] = [:]
     /// Folders whose version time is known, including a history that has no versions yet.
     private var versionKnown = Set<String>()
-    private var catchUpQueue: [String] = []
-    /// True from the launch pass until those checks finish. Interval checks wait.
-    private var catchUpActive = false
+    /// When each folder last had its bytes read. The 15-minute check stays a fast read until this is a day old.
+    private var lastDaily: [String: Date] = [:]
+    /// Size and the last finished walk. A long folder waits behind shorter folders that are also due.
+    private var folderPace: [String: FolderPace] = [:]
+    /// Launch catch-up. Interval checks wait while `active` is set.
+    /// The folder list is published after the pace read. An empty list before that is not the end of the pass.
+    private var catchUpPass = CatchUpPass()
     /// Keeps the schedule out of App Nap while the window is hidden. The Mac can still sleep.
     private var scheduleActivity: NSObjectProtocol?
     /// Snapshot requests made while one is already running, in the order they were made.
@@ -90,6 +140,9 @@ final class AppModel: ObservableObject {
     private let snapshotCancel = SnapshotCancel()
     private let defaultsKey = "chronicle.library"
     private let snapshotRootKey = "chronicle.snapshotRoot"
+    private let checksKey = "chronicle.checks"
+    private let dailyKey = "chronicle.dailyRead"
+    private let paceKey = "chronicle.pace"
     private var started = false
     private var thinNote = ""
     /// Bumped whenever a newer version list is scheduled. An older load does not replace it.
@@ -114,6 +167,9 @@ final class AppModel: ObservableObject {
     private var launchPassPending = false
     /// Vault paths whose stored-byte count is already queued. One walk at a time per vault.
     private var totalsInFlight = Set<String>()
+    /// A count was asked for again while that walk was still running. The result in
+    /// progress is not published, and one more walk starts when it finishes.
+    private var totalsRerun = Set<String>()
 
     var selectedLibrary: Library? {
         libraries.first { $0.id == selection }
@@ -157,7 +213,17 @@ final class AppModel: ObservableObject {
             return "Changes waiting. Next version \(TimeText.display(when))."
         }
         if selectedIsDirty { return "Changes waiting." }
-        return "Watching. Nothing new since the last version."
+        return CheckLine.idle(
+            saved: latestDate,
+            check: folderChecks[library.id],
+            fallback: "Watching. Nothing new since the last version."
+        )
+    }
+
+    /// The folder row. Empty until a check finishes without a new version.
+    func checkLine(_ id: String) -> String? {
+        let saved = id == selection ? (latestDate ?? savedAt[id]) : savedAt[id]
+        return CheckLine.text(saved: saved, check: folderChecks[id])
     }
 
     var snapshotLocation: String {
@@ -184,6 +250,7 @@ final class AppModel: ObservableObject {
         started = true
         launchPassPending = true
         loadLibraries()
+        loadClocks()
         if selection == nil {
             selection = UserDefaults.standard.string(forKey: defaultsKey)
         }
@@ -211,30 +278,51 @@ final class AppModel: ObservableObject {
 
     /// Edits made while the app was closed never produced a filesystem event.
     /// Save a version of each automatic folder when the fast check sees a change.
+    /// A long folder waits until the shorter ones have been checked.
     private func catchUp() {
-        let ids = libraries.compactMap { library -> String? in
+        let queued: [(id: String, vault: String)] = libraries.compactMap { library in
             guard Policy.seconds(library.policy) != nil else { return nil }
             guard FileManager.default.fileExists(atPath: library.source) else { return nil }
             guard SnapshotPlace.isReachable(library.vault) else { return nil }
-            return library.id
+            return (library.id, library.vault)
         }
-        guard !ids.isEmpty else {
-            catchUpActive = false
+        guard !queued.isEmpty else {
+            catchUpPass.cancel()
             return
         }
+        // Paths and the pace already known are copied here. One newest head per unknown folder, not the history.
+        let known = folderPace
         work.async {
+            var learned: [String: Int64] = [:]
+            for item in queued where known[item.id] == nil {
+                if let bytes = Vault.latestLogicalBytes(URL(fileURLWithPath: item.vault)) {
+                    learned[item.id] = bytes
+                }
+            }
             DispatchQueue.main.async {
-                self.catchUpQueue.append(contentsOf: ids)
-                self.catchUpActive = true
+                var changed = false
+                for (id, bytes) in learned where self.folderPace[id] == nil {
+                    self.folderPace[id] = FolderPace(logicalBytes: bytes, walkSeconds: nil)
+                    changed = true
+                }
+                if changed { self.persistClocks() }
+                // Stop during this read cleared the launch pass. Do not start it again.
+                guard self.catchUpPass.active else { return }
+                let ids = Self.orderFolders(queued.map(\.id), long: self.longIDs())
+                self.catchUpPass.publish(ids)
                 self.catchUpNext()
             }
         }
     }
 
+    private func longIDs() -> Set<String> {
+        Set(folderPace.compactMap { id, pace in
+            Self.isLongFolder(logicalBytes: pace.logicalBytes, walkSeconds: pace.walkSeconds) ? id : nil
+        })
+    }
+
     private func catchUpNext() {
-        guard !working else { return }
-        while let id = catchUpQueue.first {
-            catchUpQueue.removeFirst()
+        while let id = catchUpPass.take(working: working) {
             guard let library = libraries.first(where: { $0.id == id }),
                   Policy.seconds(library.policy) != nil,
                   FileManager.default.fileExists(atPath: library.source),
@@ -244,22 +332,23 @@ final class AppModel: ObservableObject {
             }
             return
         }
-        catchUpActive = false
     }
 
     private func endCatchUp() {
-        catchUpQueue.removeAll()
-        catchUpActive = false
+        catchUpPass.cancel()
     }
 
     private func forgetSchedule(_ id: String) {
         lastAutomaticCheck.removeValue(forKey: id)
         savedAt.removeValue(forKey: id)
         versionKnown.remove(id)
-        catchUpQueue.removeAll { $0 == id }
-        if catchUpQueue.isEmpty, !working {
-            catchUpActive = false
-        }
+        lastDaily.removeValue(forKey: id)
+        folderPace.removeValue(forKey: id)
+        var checks = folderChecks
+        checks.removeValue(forKey: id)
+        folderChecks = checks
+        persistClocks()
+        catchUpPass.forget(id, working: working)
     }
 
     /// A version time we already read. Later ticks use this instead of listing the history.
@@ -272,6 +361,64 @@ final class AppModel: ObservableObject {
         guard let date = TimeText.parse(created) else { return }
         savedAt[id] = date
         versionKnown.insert(id)
+    }
+
+    private func isScheduled(_ reason: String) -> Bool {
+        reason == "watch" || reason == "catchup" || reason == "daily"
+    }
+
+    private func noteCheck(_ id: String, nothingNew: Bool) {
+        var checks = folderChecks
+        checks[id] = FolderCheck(at: Date(), nothingNew: nothingNew)
+        folderChecks = checks
+        persistClocks()
+    }
+
+    /// A full read finished or was stopped. The next one waits a day, and the 15-minute check stays fast.
+    private func noteDaily(_ id: String) {
+        lastDaily[id] = Date()
+        persistClocks()
+    }
+
+    /// A walk that finished. The size comes from a saved version when there is one.
+    /// A stop does not call this: a partial walk must not make a large folder look quick.
+    private func notePace(_ id: String, logicalBytes: Int64?, seconds: TimeInterval) {
+        var pace = folderPace[id] ?? FolderPace(logicalBytes: 0, walkSeconds: nil)
+        if let logicalBytes {
+            pace.logicalBytes = logicalBytes
+        }
+        pace.walkSeconds = seconds
+        folderPace[id] = pace
+        persistClocks()
+    }
+
+    private func loadClocks() {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: checksKey),
+           let checks = try? JSONDecoder().decode([String: FolderCheck].self, from: data) {
+            folderChecks = checks
+        }
+        if let data = defaults.data(forKey: dailyKey),
+           let daily = try? JSONDecoder().decode([String: Date].self, from: data) {
+            lastDaily = daily
+        }
+        if let data = defaults.data(forKey: paceKey),
+           let pace = try? JSONDecoder().decode([String: FolderPace].self, from: data) {
+            folderPace = pace
+        }
+    }
+
+    private func persistClocks() {
+        let defaults = UserDefaults.standard
+        if let data = try? JSONEncoder().encode(folderChecks) {
+            defaults.set(data, forKey: checksKey)
+        }
+        if let data = try? JSONEncoder().encode(lastDaily) {
+            defaults.set(data, forKey: dailyKey)
+        }
+        if let data = try? JSONEncoder().encode(folderPace) {
+            defaults.set(data, forKey: paceKey)
+        }
     }
 
     func addFolder() {
@@ -479,6 +626,12 @@ final class AppModel: ObservableObject {
         let cancelFlag = snapshotCancel
         var lastProgress = Date.distantPast
         work.async {
+            // Time the walk that runs. A stop leaves the previous pace in place,
+            // so cutting a large folder off does not make it look quick.
+            let started = Date()
+            var walked: TimeInterval = 0
+            var timed = false
+            var paceBytes: Int64?
             do {
                 let snap = try Vault.snapshot(
                     source: source,
@@ -494,6 +647,9 @@ final class AppModel: ObservableObject {
                     },
                     isCancelled: { cancelFlag.isSet() }
                 )
+                walked = Date().timeIntervalSince(started)
+                timed = true
+                paceBytes = snap?.stats.logicalBytes
                 let heads = try Vault.listHeads(vault)
                 let shown = Vault.rowGlances(vault: vault, heads: heads)
                 let skip = (try? Vault.config(vault).skipNames.joined(separator: ", ")) ?? VaultConfig.defaultSkip.joined(separator: ", ")
@@ -508,9 +664,15 @@ final class AppModel: ObservableObject {
                     }
                     if let snap {
                         self.rememberSaved(id, created: snap.created)
-                    } else if reason == "watch" || reason == "catchup" {
+                        self.noteCheck(id, nothingNew: false)
+                    } else if self.isScheduled(reason) {
                         self.lastAutomaticCheck[id] = Date()
+                        self.noteCheck(id, nothingNew: true)
                     }
+                    if verify {
+                        self.noteDaily(id)
+                    }
+                    self.notePace(id, logicalBytes: paceBytes, seconds: walked)
                     self.selectedIsDirty = self.dirty.contains(self.selection ?? "")
                     if stillHere {
                         self.shownLibrary = id
@@ -545,7 +707,7 @@ final class AppModel: ObservableObject {
                         if self.banner.hasPrefix("Checking") || stoppedLate { self.banner = self.thinNote }
                     } else if stillHere {
                         self.banner = "Nothing changed."
-                    } else if self.banner == "Reading the folder…" || stoppedLate {
+                    } else if self.banner == "Reading the folder…" || self.banner == "Re-reading every file…" || stoppedLate {
                         self.banner = self.thinNote
                     }
                     if stoppedLate {
@@ -556,18 +718,26 @@ final class AppModel: ObservableObject {
                     }
                 }
             } catch {
+                if !timed {
+                    walked = Date().timeIntervalSince(started)
+                }
+                let seconds = walked
+                let bytes = paceBytes
                 DispatchQueue.main.async {
                     let cancelled = (error as? ChronicleError)?.code == .snapshotCancelled
                     self.finishWork()
                     if cancelled {
                         self.banner = "Stopped. The version was not saved."
                         self.lastAutomaticCheck[id] = Date()
+                        if verify { self.noteDaily(id) }
                         self.pendingUser.removeAll()
                         self.endCatchUp()
                     } else {
-                        if reason == "watch" || reason == "catchup" {
+                        self.notePace(id, logicalBytes: bytes, seconds: seconds)
+                        if self.isScheduled(reason) {
                             self.lastAutomaticCheck[id] = Date()
                         }
+                        if verify { self.noteDaily(id) }
                         self.banner = error.localizedDescription
                         self.resumeWork(completion)
                     }
@@ -808,13 +978,13 @@ final class AppModel: ObservableObject {
             do {
                 try Vault.restore(vault: vault, snapshot: id, dest: dest, allowInsideSource: false)
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = "Restored to \(dest.path)"
                     NSWorkspace.shared.activateFileViewerSelecting([dest])
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = error.localizedDescription
                 }
             }
@@ -855,13 +1025,69 @@ final class AppModel: ObservableObject {
             do {
                 try Vault.restoreFile(vault: vault, snapshot: id, path: path, dest: url, allowInsideSource: false)
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = "Restored \(path)"
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
+                    self.banner = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// One file goes back to its path in the watched folder. The copy finishes before that file is replaced.
+    func putBackSelectedFile() {
+        guard !working, let library = selectedLibrary, let id = selectedSnapshotID, let row = selectedRow else {
+            banner = "Choose a file in this version."
+            return
+        }
+        if row.kind == "dir" {
+            banner = "Choose a file to restore."
+            return
+        }
+        if row.change == "unread" {
+            banner = "Chronicle could not read that file, so this version does not have it."
+            return
+        }
+        if row.change == "removed" {
+            banner = "That file is gone in this version. Restore it from the previous one."
+            return
+        }
+        if !FileManager.default.fileExists(atPath: library.source) {
+            banner = "The folder is missing."
+            return
+        }
+        let path = row.path
+        let name = (path as NSString).lastPathComponent
+        let source = URL(fileURLWithPath: library.source)
+        let vault = URL(fileURLWithPath: library.vault)
+        let alert = NSAlert()
+        alert.messageText = "Put \(name) back?"
+        alert.informativeText = "Chronicle writes the saved copy first. The file in the watched folder is replaced only after that copy is complete."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Put Back")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[1].keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard !working else {
+            banner = "Chronicle is still finishing the last job."
+            return
+        }
+        begin("Putting \(name) back…")
+        work.async {
+            do {
+                let dest = try Vault.putBack(vault: vault, snapshot: id, path: path, source: source)
+                DispatchQueue.main.async {
+                    self.finishJob()
+                    self.banner = "Put back \(path)"
+                    NSWorkspace.shared.activateFileViewerSelecting([dest])
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.finishJob()
                     self.banner = error.localizedDescription
                 }
             }
@@ -950,13 +1176,13 @@ final class AppModel: ObservableObject {
             do {
                 try Vault.restoreDirectory(vault: vault, snapshot: snapshot, path: path, dest: dest, allowInsideSource: false)
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = "Restored to \(dest.path)"
                     NSWorkspace.shared.activateFileViewerSelecting([dest])
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = error.localizedDescription
                 }
             }
@@ -997,7 +1223,7 @@ final class AppModel: ObservableObject {
         }
         guard launchPassPending else { return }
         launchPassPending = false
-        catchUpActive = true
+        catchUpPass.begin()
         let vaults = libraries.map { (name: $0.name, vault: $0.vault) }
         let nameEach = vaults.count > 1
         work.async {
@@ -1035,12 +1261,17 @@ final class AppModel: ObservableObject {
 
     private func loadTotals(vault: URL, libraryID: String) {
         let path = vault.path
-        if totalsInFlight.contains(path) { return }
+        if totalsInFlight.contains(path) {
+            totalsRerun.insert(path)
+            return
+        }
         totalsInFlight.insert(path)
         totalsQueue.async {
             let measured = try? Vault.totals(vault)
             DispatchQueue.main.async {
-                self.totalsInFlight.remove(path)
+                // The version rows from this same count are still being read.
+                // A request that arrived meanwhile must not publish this figure.
+                guard self.totalsInFlight.contains(path), !self.totalsRerun.contains(path) else { return }
                 guard self.selection == libraryID, let measured else { return }
                 self.totals = measured
                 TotalsMemory.write(path, measured)
@@ -1048,6 +1279,12 @@ final class AppModel: ObservableObject {
             let heads = (try? Vault.listHeads(vault)) ?? []
             let shown = Vault.rowGlances(vault: vault, heads: heads)
             DispatchQueue.main.async {
+                let again = self.totalsRerun.remove(path) != nil
+                self.totalsInFlight.remove(path)
+                if again, self.selection == libraryID {
+                    self.loadTotals(vault: vault, libraryID: libraryID)
+                    return
+                }
                 guard self.selection == libraryID else { return }
                 self.glances = shown
             }
@@ -1121,12 +1358,12 @@ final class AppModel: ObservableObject {
             do {
                 let freed = try Vault.delete(vault: vault, id: id)
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = "Deleted the version. Freed \(ByteText.string(freed))."
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = error.localizedDescription
                 }
             }
@@ -1141,7 +1378,7 @@ final class AppModel: ObservableObject {
             do {
                 let cleaned = try Vault.clean(vault)
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     if cleaned.thinning.count > 0 {
                         self.banner = ThinText.sentence(
                             names: ThinText.names(cleaned.thinning),
@@ -1154,7 +1391,7 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = error.localizedDescription
                 }
             }
@@ -1278,12 +1515,12 @@ final class AppModel: ObservableObject {
                     }
                 }
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = "Snapshots are in \(dest.path)."
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = error.localizedDescription
                 }
             }
@@ -1308,7 +1545,7 @@ final class AppModel: ObservableObject {
                     DispatchQueue.main.async { self.progressPath = path }
                 }
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = report.summary
                     if !report.problems.isEmpty {
                         self.presentVerify(report)
@@ -1316,7 +1553,7 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.finishWork()
+                    self.finishJob()
                     self.banner = error.localizedDescription
                 }
             }
@@ -1355,7 +1592,7 @@ final class AppModel: ObservableObject {
     }
 
     private func tick() {
-        guard !working, !scheduling, !catchUpActive, !launchPassPending else { return }
+        guard !working, !scheduling, !catchUpPass.active, !launchPassPending else { return }
         let now = Date()
         let candidates = libraries.map { library in
             (
@@ -1370,6 +1607,7 @@ final class AppModel: ObservableObject {
         }
         guard candidates.contains(where: { $0.interval != nil }) else { return }
         scheduling = true
+        let long = longIDs()
         work.async {
             var ready: [(id: String, interval: TimeInterval?, dirty: Bool, latest: Date?, checked: Date?)] = []
             var seed: (id: String, vault: String, interval: TimeInterval, checked: Date?)?
@@ -1389,7 +1627,7 @@ final class AppModel: ObservableObject {
                 seeded = (seed.id, latest)
                 ready.append((seed.id, seed.interval, false, latest, seed.checked))
             }
-            let chosen = Self.dueFolder(ready, now: now)
+            let chosen = Self.dueFolder(ready, now: now, long: long)
             DispatchQueue.main.async {
                 self.scheduling = false
                 if let seeded {
@@ -1398,18 +1636,22 @@ final class AppModel: ObservableObject {
                         self.savedAt[seeded.id] = latest
                     }
                 }
-                guard !self.launchPassPending, !self.catchUpActive, !self.working, let chosen else { return }
-                self.takeSnapshot(libraryID: chosen, reason: "watch", verify: false)
+                guard !self.launchPassPending, !self.catchUpPass.active, !self.working, let chosen else { return }
+                let full = CheckLine.wantsFullRead(last: self.lastDaily[chosen], now: Date())
+                self.takeSnapshot(libraryID: chosen, reason: full ? "daily" : "watch", verify: full)
             }
         }
     }
 
     /// The first folder whose own interval has passed since its latest version or its last empty check.
+    /// A long folder waits until every shorter folder that is also due has been checked.
     static func nextDue(
         _ items: [(id: String, interval: TimeInterval, latest: Date?, checked: Date?)],
-        now: Date
+        now: Date,
+        long: Set<String> = []
     ) -> String? {
-        for item in items {
+        let ranked = items.filter { !long.contains($0.id) } + items.filter { long.contains($0.id) }
+        for item in ranked {
             let recent = [item.latest, item.checked].compactMap { $0 }.max()
             if let recent, now.timeIntervalSince(recent) < item.interval { continue }
             return item.id
@@ -1417,17 +1659,33 @@ final class AppModel: ObservableObject {
         return nil
     }
 
+    /// Shorter folders keep their order. Long folders move behind them and keep theirs.
+    static func orderFolders(_ ids: [String], long: Set<String>) -> [String] {
+        ids.filter { !long.contains($0) } + ids.filter { long.contains($0) }
+    }
+
+    /// A finished walk of two minutes or more is a long folder.
+    /// Until a walk has been timed, 20 GiB of logical size is enough to wait.
+    static func isLongFolder(logicalBytes: Int64, walkSeconds: TimeInterval?) -> Bool {
+        if let walkSeconds {
+            return walkSeconds >= 120
+        }
+        return logicalBytes >= Int64(20) * 1024 * 1024 * 1024
+    }
+
     /// The first automatic folder whose interval has passed. A missed change still qualifies.
     /// `dirty` is ignored: the interval is the gate, not a filesystem event.
+    /// A long folder waits behind shorter folders that are also due. Its own interval still applies.
     static func dueFolder(
         _ items: [(id: String, interval: TimeInterval?, dirty: Bool, latest: Date?, checked: Date?)],
-        now: Date
+        now: Date,
+        long: Set<String> = []
     ) -> String? {
         let automatic = items.compactMap { item -> (id: String, interval: TimeInterval, latest: Date?, checked: Date?)? in
             guard let interval = item.interval else { return nil }
             return (item.id, interval, item.latest, item.checked)
         }
-        return nextDue(automatic, now: now)
+        return nextDue(automatic, now: now, long: long)
     }
 
     private func markDirty(_ root: String) {
@@ -1462,6 +1720,13 @@ final class AppModel: ObservableObject {
             refreshPending = false
             refresh()
         }
+    }
+
+    /// A restore, delete, verify, clean, or move. A snapshot queued during it runs next,
+    /// then any launch check that was waiting.
+    private func finishJob() {
+        finishWork()
+        resumeWork(nil)
     }
 
     private enum PlaceAnswer {

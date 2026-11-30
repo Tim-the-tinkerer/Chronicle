@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.0.41
+
+- A restore that cannot replace a folder leaves that folder beside the destination. The saved copy is on disk before it replaces the original. A file saved with no permissions comes back that way. A folder that was never readable is not stored as an empty folder. A stored-byte count already running starts again after the history changes. A job during the launch check no longer stops the later folders. A new destination inside the watched folder is still refused when its path is spelled with `/private`.
+
+## 1.0.40
+
+- The version row stays a count. It does not list the file names.
+
+## 1.0.39
+
+- A version that changes only a few paths names them. A larger change stays a count.
+
+## 1.0.38
+
+- Put Back writes one file back into the watched folder, and replaces it only after the saved copy is complete.
+
+## 1.0.37
+
+- A long folder waits until the smaller folders that are due have been checked. Its own interval still applies.
+
+## 1.0.36
+
+- A folder says when it was last checked and nothing had changed. Once a day that check reads every file, so a copy that keeps the old modification time is still saved.
+
 ## 1.0.35
 
 - Chronicle opens at login and checks each automatic folder when its interval has passed, even when a change was missed.

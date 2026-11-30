@@ -118,6 +118,12 @@ struct ContentView: View {
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        if let line = model.checkLine(library.id) {
+                            Text(line)
+                                .font(.system(size: 10))
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(2)
+                        }
                     }
                     .padding(.vertical, 3)
                     .tag(library.id)
@@ -318,7 +324,7 @@ struct ContentView: View {
             } else if !model.banner.isEmpty {
                 Text(model.banner).lineLimit(3)
             } else {
-                Text(model.idleLine).lineLimit(1).truncationMode(.middle)
+                Text(model.idleLine).lineLimit(2).truncationMode(.middle)
             }
             Spacer()
         }
@@ -463,8 +469,12 @@ struct ContentView: View {
     private var restoreBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                restoreVersionButton
+                putBackButton
                 restoreFileButton
+                Spacer(minLength: 8)
+            }
+            HStack(spacing: 8) {
+                restoreVersionButton
                 Spacer(minLength: 8)
             }
             HStack(spacing: 8) {
@@ -481,6 +491,14 @@ struct ContentView: View {
             .buttonStyle(ChronicleButtonStyle(kind: .primary))
             .disabled(model.busy || model.selectedSnapshotID == nil)
             .fixedSize()
+    }
+
+    private var putBackButton: some View {
+        Button("Put Back") { model.putBackSelectedFile() }
+            .buttonStyle(ChronicleButtonStyle(kind: .primary))
+            .disabled(model.busy || model.selectedRow == nil || model.selectedRow?.kind == "dir" || model.selectedRow?.change == "removed" || model.selectedRow?.change == "unread")
+            .fixedSize()
+            .help("Put this file back in the watched folder. The saved copy is finished before the file there is replaced.")
     }
 
     private var restoreFileButton: some View {

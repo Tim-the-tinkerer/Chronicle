@@ -206,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func reread(_ sender: Any?) { model.takeSnapshot(reason: "manual", verify: true) }
     @objc private func restore(_ sender: Any?) { model.restoreSelected() }
     @objc private func restoreFile(_ sender: Any?) { model.restoreSelectedFile() }
+    @objc private func putBack(_ sender: Any?) { model.putBackSelectedFile() }
     @objc private func restoreDirectory(_ sender: Any?) { model.restoreSelectedDirectory() }
     @objc private func deleteVersion(_ sender: Any?) { model.deleteSelectedSnapshot() }
     @objc private func clean(_ sender: Any?) { model.cleanSelected() }
@@ -284,6 +285,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         restoreItem.target = self
         let fileRestore = fileMenu.addItem(withTitle: "Restore File…", action: #selector(restoreFile(_:)), keyEquivalent: "e")
         fileRestore.target = self
+        let putBackItem = fileMenu.addItem(withTitle: "Put Back…", action: #selector(putBack(_:)), keyEquivalent: "b")
+        putBackItem.target = self
         let folderRestore = fileMenu.addItem(withTitle: "Restore Folder…", action: #selector(restoreDirectory(_:)), keyEquivalent: "e")
         folderRestore.keyEquivalentModifierMask = [.command, .shift]
         folderRestore.target = self

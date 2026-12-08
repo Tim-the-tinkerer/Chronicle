@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.48
+
+- Snapshots are kept on an external drive. A folder on this Mac is no longer a place for them.
+
+## 1.0.47
+
+- A folder with changed contents is marked before you open it.
+
+## 1.0.46
+
+- In the home folder, hidden folders and hidden files start left out. That default is only for the home folder itself.
+
+## 1.0.45
+
+- Add Folder lists the hidden files directly inside the folder, and they start left out. A checked file is only that top-level file.
+
+## 1.0.44
+
+- Add Folder can keep chunks at 8 / 32 / 128 KB, or use 16 / 64 / 256 KB. That choice is made when the folder is created and stays with it.
+
+## 1.0.43
+
+- The version list appears while a large history is being thinned. Opening another folder does not leave that list blank until the walk finishes.
+
+## 1.0.42
+
+- Add Folder can name the watched folder. Several folders can be added together, and each one is named. They share one place for their histories, and each keeps its own.
+
 ## 1.0.41
 
 - A restore that cannot replace a folder leaves that folder beside the destination. The saved copy is on disk before it replaces the original. A file saved with no permissions comes back that way. A folder that was never readable is not stored as an empty folder. A stored-byte count already running starts again after the history changes. A job during the launch check no longer stops the later folders. A new destination inside the watched folder is still refused when its path is spelled with `/private`.

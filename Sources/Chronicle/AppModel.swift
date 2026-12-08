@@ -74,6 +74,8 @@ final class AppModel: ObservableObject {
     @Published var libraries: [Library] = []
     @Published var selection: String?
     @Published var summaries: [SnapshotHead] = []
+    /// True while the version list for the selected folder is being read.
+    @Published var listingVersions = false
     /// New-byte figures for the version list. A missing parent file is measured once.
     @Published var glances: [String: VersionGlance] = [:]
     @Published var selectedSnapshotID: String?
@@ -110,6 +112,9 @@ final class AppModel: ObservableObject {
     private let work = DispatchQueue(label: "com.tim.chronicle.work", qos: .userInitiated)
     /// Version browsing stays off the snapshot queue, so a launch check does not hold the file list.
     private let browse = DispatchQueue(label: "com.tim.chronicle.browse", qos: .userInitiated)
+    /// The version list stays off the snapshot queue. Launch thinning of a large history
+    /// must not leave that list blank.
+    private let versionsQueue = DispatchQueue(label: "com.tim.chronicle.versions", qos: .userInitiated)
     /// Counting every stored chunk stays off the file list, and starts after that list is visible.
     private let totalsQueue = DispatchQueue(label: "com.tim.chronicle.totals", qos: .utility)
     private let watch = FolderWatch()
@@ -227,7 +232,7 @@ final class AppModel: ObservableObject {
     }
 
     var snapshotLocation: String {
-        guard let library = selectedLibrary else { return "On this Mac" }
+        guard let library = selectedLibrary else { return "External drive" }
         if FileManager.default.fileExists(atPath: library.vault) {
             return library.vault
         }
@@ -426,100 +431,159 @@ final class AppModel: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = true
         panel.prompt = "Watch"
-        panel.message = "Chronicle keeps every version of this folder, and stores only what changes."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let path = url.resolvingSymlinksInPath().path
-        if libraries.contains(where: { PathGuard.standardized($0.source) == PathGuard.standardized(path) }) {
-            banner = "That folder already has a history."
+        panel.message = "Select one folder, or several. Chronicle keeps every version of each one, and stores only what changes."
+        guard panel.runModal() == .OK else { return }
+        var picked: [(path: String, diskName: String)] = []
+        var seen = Set<String>()
+        var alreadyWatched = false
+        for url in panel.urls {
+            let path = url.resolvingSymlinksInPath().path
+            let key = PathGuard.standardized(path)
+            if !seen.insert(key).inserted { continue }
+            if libraries.contains(where: { PathGuard.standardized($0.source) == key }) {
+                alreadyWatched = true
+                continue
+            }
+            let disk = url.lastPathComponent
+            picked.append((path, disk.isEmpty ? "Folder" : disk))
+        }
+        if picked.isEmpty {
+            if alreadyWatched {
+                banner = "That folder already has a history."
+            }
             return
         }
-        guard let answer = askWhere(moving: false) else { return }
-        let id = UUID().uuidString
-        let name = url.lastPathComponent
-        let sourceURL = URL(fileURLWithPath: path, isDirectory: true)
-        let vault: URL
-        var clearRemembered = false
-        var rememberedRoot: URL?
+        guard let answer = askWhere(moving: false, several: picked.count > 1) else { return }
+        let chosen: URL?
+        let flags: (isVolume: Bool, isEmpty: Bool, isVault: Bool)?
         switch answer {
-        case .onThisMac:
-            do {
-                vault = try SnapshotPlace.locate(
-                    name: name,
-                    id: id,
-                    onThisMacRoot: vaultsRoot(),
-                    chosen: nil,
-                    isVolume: false,
-                    isEmpty: false,
-                    isVault: false,
-                    source: sourceURL,
-                    current: nil
-                )
-            } catch {
-                banner = error.localizedDescription
-                return
-            }
-            clearRemembered = true
         case .remembered(let root):
-            let child = SnapshotPlace.child(in: root, name: name)
-            if let problem = placementProblem(child, source: sourceURL, current: nil) {
-                banner = problem
+            if !SnapshotPlace.isExternalDrive(root) {
+                banner = "Chronicle keeps snapshots on an external drive."
                 return
             }
-            vault = child
+            chosen = nil
+            flags = nil
         case .choose:
-            guard let picked = pickSnapshotFolder() else { return }
-            let flags = folderFlags(picked)
+            guard let place = pickSnapshotFolder() else { return }
+            if !SnapshotPlace.isExternalDrive(place) {
+                banner = "Chronicle keeps snapshots on an external drive."
+                return
+            }
+            chosen = place
+            flags = folderFlags(place)
+        }
+        // An empty folder is the vault when one library is added. Several libraries each get a folder inside it.
+        let nestInEmptyFolder = picked.count > 1 && flags?.isEmpty == true && flags?.isVolume != true
+        var added: [(id: String, skip: [String])] = []
+        var problem: String?
+        var rememberedRoot: URL?
+        for (index, source) in picked.enumerated() {
+            let sourceURL = URL(fileURLWithPath: source.path, isDirectory: true)
+            let title = picked.count > 1 ? "\(source.diskName) (\(index + 1) of \(picked.count))" : source.diskName
+            // The place panel has returned. Each list opens on its own. Snapshots start after the last one.
+            guard let setup = FolderSetupPanel(folderName: title, diskName: source.diskName, source: sourceURL).run() else {
+                continue
+            }
+            let id = UUID().uuidString
+            let name = setup.name
+            let vault: URL
+            switch answer {
+            case .remembered(let root):
+                let child = SnapshotPlace.child(in: root, name: name)
+                if let reason = placementProblem(child, source: sourceURL, current: nil) {
+                    problem = reason
+                    if picked.count > 1 {
+                        noteSetupProblem(reason)
+                    }
+                    continue
+                }
+                vault = child
+            case .choose:
+                guard let chosen, let flags else { continue }
+                do {
+                    vault = try SnapshotPlace.locate(
+                        name: name,
+                        id: id,
+                        onThisMacRoot: URL(fileURLWithPath: "/"),
+                        chosen: chosen,
+                        isVolume: flags.isVolume,
+                        isEmpty: nestInEmptyFolder ? false : flags.isEmpty,
+                        isVault: flags.isVault,
+                        source: sourceURL,
+                        current: nil
+                    )
+                } catch {
+                    let reason = error.localizedDescription
+                    problem = reason
+                    if picked.count > 1 {
+                        noteSetupProblem(reason)
+                    }
+                    continue
+                }
+                if rememberedRoot == nil {
+                    rememberedRoot = nestInEmptyFolder
+                        ? chosen.resolvingSymlinksInPath().standardizedFileURL
+                        : SnapshotPlace.rememberedRoot(
+                            chosen: chosen,
+                            isVolume: flags.isVolume,
+                            isEmpty: flags.isEmpty
+                        )
+                }
+            }
             do {
-                vault = try SnapshotPlace.locate(
-                    name: name,
-                    id: id,
-                    onThisMacRoot: vaultsRoot(),
-                    chosen: picked,
-                    isVolume: flags.isVolume,
-                    isEmpty: flags.isEmpty,
-                    isVault: flags.isVault,
+                try Vault.prepare(
+                    vault: vault,
                     source: sourceURL,
-                    current: nil
+                    name: name,
+                    skipNames: setup.skipNames,
+                    chunk: setup.chunk
                 )
             } catch {
-                banner = error.localizedDescription
-                return
+                let reason = error.localizedDescription
+                problem = reason
+                if picked.count > 1 {
+                    noteSetupProblem(reason)
+                }
+                continue
             }
-            rememberedRoot = SnapshotPlace.rememberedRoot(
-                chosen: picked,
-                isVolume: flags.isVolume,
-                isEmpty: flags.isEmpty
-            )
+            libraries.append(Library(
+                id: id,
+                name: name,
+                source: source.path,
+                vault: vault.path,
+                policy: "quarter",
+                added: TimeText.nowISO()
+            ))
+            added.append((id, setup.skipNames))
+            selection = id
         }
-        // The place panel has returned. This list opens on its own, then the snapshot starts.
-        guard let skipNames = FolderSetupPanel(folderName: name, source: sourceURL).run() else { return }
-        do {
-            try Vault.prepare(vault: vault, source: sourceURL, name: name, skipNames: skipNames)
-        } catch {
-            banner = error.localizedDescription
+        guard let last = added.last else {
+            if let problem, picked.count == 1 {
+                banner = problem
+            }
             return
         }
-        if clearRemembered {
-            UserDefaults.standard.removeObject(forKey: snapshotRootKey)
-        } else if let rememberedRoot {
+        if let rememberedRoot {
             UserDefaults.standard.set(rememberedRoot.path, forKey: snapshotRootKey)
         }
-        let library = Library(
-            id: id,
-            name: name,
-            source: path,
-            vault: vault.path,
-            policy: "quarter",
-            added: TimeText.nowISO()
-        )
-        libraries.append(library)
         saveLibraries()
-        selection = id
-        UserDefaults.standard.set(id, forKey: defaultsKey)
-        skipLine = skipNames.joined(separator: ", ")
+        UserDefaults.standard.set(last.id, forKey: defaultsKey)
+        skipLine = last.skip.joined(separator: ", ")
         rewatch()
-        takeSnapshot(libraryID: id, reason: "first", verify: false)
+        for item in added {
+            takeSnapshot(libraryID: item.id, reason: "first", verify: false)
+        }
+    }
+
+    /// A place that cannot hold one folder of a several-folder setup. The sentence is the same one a single folder shows in the status line.
+    private func noteSetupProblem(_ text: String) {
+        let alert = NSAlert()
+        alert.messageText = text
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     func removeSelectedLibrary() {
@@ -604,6 +668,11 @@ final class AppModel: ObservableObject {
             completion?()
             return
         }
+        if !SnapshotPlace.isExternalDrive(URL(fileURLWithPath: library.vault)) {
+            banner = "Chronicle keeps snapshots on an external drive."
+            completion?()
+            return
+        }
         working = true
         busy = true
         snapshotActive = true
@@ -675,6 +744,7 @@ final class AppModel: ObservableObject {
                     self.notePace(id, logicalBytes: paceBytes, seconds: walked)
                     self.selectedIsDirty = self.dirty.contains(self.selection ?? "")
                     if stillHere {
+                        self.listingVersions = false
                         self.shownLibrary = id
                         self.summaries = heads
                         self.glances = shown
@@ -778,6 +848,7 @@ final class AppModel: ObservableObject {
         guard let library = selectedLibrary else {
             listEpoch += 1
             shownLibrary = nil
+            listingVersions = false
             summaries = []
             glances = [:]
             clearBrowser()
@@ -803,6 +874,7 @@ final class AppModel: ObservableObject {
             thinningLog = .empty
             thinningReadable = true
         }
+        listingVersions = true
         if working {
             refreshPending = true
             return
@@ -810,6 +882,7 @@ final class AppModel: ObservableObject {
         let vault = URL(fileURLWithPath: library.vault)
         guard FileManager.default.fileExists(atPath: vault.path) else {
             listEpoch += 1
+            listingVersions = false
             summaries = []
             glances = [:]
             clearBrowser()
@@ -828,13 +901,15 @@ final class AppModel: ObservableObject {
         listEpoch += 1
         let epoch = listEpoch
         let libraryID = library.id
-        work.async {
+        // Launch thinning and a snapshot share `work`. The version list must not wait on that walk.
+        versionsQueue.async {
             let heads = (try? Vault.listHeads(vault)) ?? []
             let shown = Vault.storedGlances(heads)
             let skip = (try? Vault.config(vault).skipNames.joined(separator: ", ")) ?? VaultConfig.defaultSkip.joined(separator: ", ")
             let history = Vault.thinningHistory(vault)
             DispatchQueue.main.async {
                 guard epoch == self.listEpoch, !self.working, self.selection == libraryID else { return }
+                self.listingVersions = false
                 self.shownLibrary = libraryID
                 self.summaries = heads
                 self.glances = shown
@@ -1432,24 +1507,11 @@ final class AppModel: ObservableObject {
         let current = URL(fileURLWithPath: library.vault, isDirectory: true)
         let dest: URL
         switch answer {
-        case .onThisMac:
-            do {
-                dest = try SnapshotPlace.locate(
-                    name: library.name,
-                    id: library.id,
-                    onThisMacRoot: vaultsRoot(),
-                    chosen: nil,
-                    isVolume: false,
-                    isEmpty: false,
-                    isVault: false,
-                    source: sourceURL,
-                    current: current
-                )
-            } catch {
-                banner = error.localizedDescription
+        case .remembered(let root):
+            if !SnapshotPlace.isExternalDrive(root) {
+                banner = "Chronicle keeps snapshots on an external drive."
                 return
             }
-        case .remembered(let root):
             let child = SnapshotPlace.child(in: root, name: library.name)
             if let problem = placementProblem(child, source: sourceURL, current: current) {
                 banner = problem
@@ -1458,12 +1520,16 @@ final class AppModel: ObservableObject {
             dest = child
         case .choose:
             guard let picked = pickSnapshotFolder() else { return }
+            if !SnapshotPlace.isExternalDrive(picked) {
+                banner = "Chronicle keeps snapshots on an external drive."
+                return
+            }
             let flags = folderFlags(picked)
             do {
                 dest = try SnapshotPlace.locate(
                     name: library.name,
                     id: library.id,
-                    onThisMacRoot: vaultsRoot(),
+                    onThisMacRoot: URL(fileURLWithPath: "/"),
                     chosen: picked,
                     isVolume: flags.isVolume,
                     isEmpty: flags.isEmpty,
@@ -1730,39 +1796,36 @@ final class AppModel: ObservableObject {
     }
 
     private enum PlaceAnswer {
-        case onThisMac
         case remembered(URL)
         case choose
     }
 
-    private func askWhere(moving: Bool) -> PlaceAnswer? {
+    private func askWhere(moving: Bool, several: Bool = false) -> PlaceAnswer? {
         let alert = NSAlert()
         alert.messageText = moving
             ? "Where should these snapshots move?"
             : "Where should Chronicle keep the snapshots?"
         alert.informativeText = moving
-            ? "The history moves. The watched folder stays where it is."
-            : "On this Mac keeps them with Chronicle. A folder or another drive leaves the watched folder where it is."
+            ? "The history moves to an external drive. The watched folder stays where it is."
+            : several
+                ? "Chronicle keeps each history on an external drive. Each watched folder gets its own history there."
+                : "Chronicle keeps the history on an external drive. The watched folder stays where it is."
         if let remembered = rememberedRootURL() {
             alert.addButton(withTitle: "On \(placeTitle(remembered))")
-            alert.addButton(withTitle: "On this Mac")
-            alert.addButton(withTitle: "Choose Folder or Drive…")
+            alert.addButton(withTitle: "Choose Drive…")
             alert.addButton(withTitle: "Cancel")
-            alert.buttons[3].keyEquivalent = "\u{1b}"
+            alert.buttons[2].keyEquivalent = "\u{1b}"
             switch alert.runModal() {
             case .alertFirstButtonReturn: return .remembered(remembered)
-            case .alertSecondButtonReturn: return .onThisMac
-            case .alertThirdButtonReturn: return .choose
+            case .alertSecondButtonReturn: return .choose
             default: return nil
             }
         }
-        alert.addButton(withTitle: "On this Mac")
-        alert.addButton(withTitle: "Choose Folder or Drive…")
+        alert.addButton(withTitle: "Choose Drive…")
         alert.addButton(withTitle: "Cancel")
-        alert.buttons[2].keyEquivalent = "\u{1b}"
+        alert.buttons[1].keyEquivalent = "\u{1b}"
         switch alert.runModal() {
-        case .alertFirstButtonReturn: return .onThisMac
-        case .alertSecondButtonReturn: return .choose
+        case .alertFirstButtonReturn: return .choose
         default: return nil
         }
     }
@@ -1770,13 +1833,14 @@ final class AppModel: ObservableObject {
     private func rememberDefaultOnly() {
         guard let answer = askWhere(moving: false) else { return }
         switch answer {
-        case .onThisMac:
-            UserDefaults.standard.removeObject(forKey: snapshotRootKey)
-            banner = "New folders will keep their history on this Mac."
         case .remembered:
             banner = "New folders will keep their history there."
         case .choose:
             guard let picked = pickSnapshotFolder() else { return }
+            if !SnapshotPlace.isExternalDrive(picked) {
+                banner = "Chronicle keeps snapshots on an external drive."
+                return
+            }
             let flags = folderFlags(picked)
             if flags.isVault {
                 banner = "That folder is already a Chronicle history."
@@ -1798,7 +1862,7 @@ final class AppModel: ObservableObject {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "Store Here"
-        panel.message = "Store the snapshots in this folder, or on this drive. The watched folder is not moved."
+        panel.message = "Choose a folder on an external drive. The watched folder is not moved."
         if let remembered = rememberedRootURL() {
             panel.directoryURL = remembered
         }
@@ -1812,9 +1876,10 @@ final class AppModel: ObservableObject {
         let path = url.resolvingSymlinksInPath().standardizedFileURL.path
         if path.hasPrefix("/Volumes/") {
             guard SnapshotPlace.isReachable(path) else { return nil }
-            return url
+        } else if !FileManager.default.fileExists(atPath: path) {
+            return nil
         }
-        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        guard SnapshotPlace.isExternalDrive(url) else { return nil }
         return url
     }
 
@@ -1868,12 +1933,6 @@ final class AppModel: ObservableObject {
 
     private func samePlace(_ lhs: URL, _ rhs: URL) -> Bool {
         lhs.resolvingSymlinksInPath().standardizedFileURL.path == rhs.resolvingSymlinksInPath().standardizedFileURL.path
-    }
-
-    private func vaultsRoot() -> URL {
-        let root = supportDirectory().appendingPathComponent("Vaults", isDirectory: true)
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        return root
     }
 
     private func supportDirectory() -> URL {

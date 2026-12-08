@@ -2527,7 +2527,10 @@ enum Vault {
                 let change = directoryChange(
                     path: path, node: node, old: old, comparable: comparable, carried: carried, hasFiles: hasFiles
                 ) ?? "same"
-                rows.append(BrowserRow(path: path, kind: "dir", change: change, size: 0, newBytes: 0, chunkCount: 0))
+                rows.append(BrowserRow(
+                    path: path, kind: "dir", change: change, size: 0, newBytes: 0, chunkCount: 0,
+                    contents: folderContents(node: node, old: old, comparable: comparable)
+                ))
                 continue
             }
             rows.append(fileRow(path: path, node: node, old: old, comparable: comparable, carried: carried))
@@ -2734,6 +2737,15 @@ enum Vault {
         guard let old else { return "added" }
         if old.kind != "dir" || old.mode != node.mode { return "changed" }
         return nil
+    }
+
+    /// The folder entry can be unchanged while a file inside it is not.
+    /// The saved listing's id changes when any of those contents change, and reading that listing is not required.
+    private static func folderContents(node: TreeNode, old: TreeNode?, comparable: Bool) -> String {
+        guard comparable, let old, old.kind == "dir",
+              let oldTree = old.tree, let newTree = node.tree,
+              !oldTree.isEmpty, !newTree.isEmpty, oldTree != newTree else { return "" }
+        return "changed"
     }
 
     private static func fileRow(
@@ -3355,7 +3367,7 @@ enum Vault {
             parent.isEmpty ? name : parent + "/" + name
         }
 
-        /// A checked folder is that top-level folder. A usual name is left out at any depth.
+        /// A checked name is that top-level folder or file. A usual name is left out at any depth.
         func leavesOut(_ name: String, parent: String) -> Bool {
             guard skip.contains(name) else { return false }
             if parent.isEmpty { return true }
@@ -3364,17 +3376,30 @@ enum Vault {
     }
 
 
-    /// Writes `skipNames` before the first snapshot. An existing history keeps the list it already has.
-    static func prepare(vault: URL, source: URL, name: String, skipNames: [String]) throws {
+    /// Writes `skipNames` and the chunk size before the first snapshot.
+    /// An existing history keeps the list and the chunk size it already has.
+    static func prepare(vault: URL, source: URL, name: String, skipNames: [String], chunk: ChunkParams = .standard) throws {
         if !SnapshotPlace.isReachable(vault.path) {
             throw ChronicleError.fail("Snapshots are unavailable. Plug the drive back in.")
         }
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         let sourceURL = URL(fileURLWithPath: source.resolvingSymlinksInPath().path, isDirectory: true)
-        _ = try ensureConfig(vault: vault, source: sourceURL, name: name, skipNames: FolderSetup.sanitize(skipNames))
+        _ = try ensureConfig(
+            vault: vault,
+            source: sourceURL,
+            name: name,
+            skipNames: FolderSetup.sanitize(skipNames),
+            chunk: chunk
+        )
     }
 
-    private static func ensureConfig(vault: URL, source: URL, name: String, skipNames: [String] = VaultConfig.defaultSkip) throws -> VaultConfig {
+    private static func ensureConfig(
+        vault: URL,
+        source: URL,
+        name: String,
+        skipNames: [String] = VaultConfig.defaultSkip,
+        chunk: ChunkParams = .standard
+    ) throws -> VaultConfig {
         try FileManager.default.createDirectory(at: vault.appendingPathComponent("chunks"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: vault.appendingPathComponent("snapshots"), withIntermediateDirectories: true)
         let configURL = vault.appendingPathComponent("vault.json")
@@ -3385,13 +3410,14 @@ enum Vault {
             }
             return config
         }
+        try chunk.validate()
         let config = VaultConfig(
             format: AppInfo.format,
             id: UUID().uuidString,
             name: name,
             source: source.path,
             created: TimeText.nowISO(),
-            chunk: .standard,
+            chunk: chunk,
             skipNames: skipNames
         )
         try AppInfo.format.appending("\n").write(to: vault.appendingPathComponent("FORMAT"), atomically: true, encoding: .utf8)

@@ -377,7 +377,7 @@ enum RestoreTarget {
 
 enum RelPath {
     /// A usual name is left out wherever it appears. A name added in Add Folder
-    /// is only the top-level folder that was checked.
+    /// is only the top-level folder or file that was checked.
     static func isExcluded(_ path: String, names: Set<String>) -> Bool {
         let parts = path.split(separator: "/")
         guard let first = parts.first else { return false }
@@ -482,6 +482,24 @@ enum SnapshotPlace {
 
     static func child(in root: URL, name: String) -> URL {
         unique(root.standardizedFileURL, folderName(name))
+    }
+
+    /// A drive attached to the Mac, and not the one the Mac starts from.
+    /// A network volume is not one. A missing answer is not one.
+    static func acceptsVolume(internalVolume: Bool?, localVolume: Bool?) -> Bool {
+        internalVolume == false && localVolume == true
+    }
+
+    /// The volume that holds `url`, once that volume is plugged in.
+    static func isExternalDrive(_ url: URL) -> Bool {
+        var current = url.standardizedFileURL
+        while current.path != "/", !FileManager.default.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
+        }
+        let values = try? current.resourceValues(forKeys: [.volumeIsInternalKey, .volumeIsLocalKey])
+        return acceptsVolume(internalVolume: values?.volumeIsInternal, localVolume: values?.volumeIsLocal)
     }
 
     /// A missing folder on this Mac can still be created. An unplugged drive cannot,
@@ -917,6 +935,8 @@ struct BrowserRow: Identifiable, Equatable {
     var size: Int64
     var newBytes: Int64
     var chunkCount: Int
+    /// "changed" when a folder's saved contents differ and the folder entry itself does not.
+    var contents: String = ""
     var id: String { path }
 }
 

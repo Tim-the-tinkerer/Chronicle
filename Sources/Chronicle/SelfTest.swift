@@ -80,6 +80,9 @@ enum SelfTest {
             testStreamingBrowseMatchesTheDiff,
             testSnapshotLeavesTheFileListEmpty,
             testSetupLeavesOutAFolderBeforeTheFirstSnapshot,
+            testAFolderCanBeNamedWhenItIsAdded,
+            testANewFolderCanUseLargerChunks,
+            testSetupLeavesOutAHiddenFile,
             testVersionTreeGroupsTheFiles,
             testOpeningADirectoryDoesNotReadItsChildren,
             testADatabaseWalkWaitsWhileAFolderIsOpen,
@@ -1724,6 +1727,21 @@ enum SelfTest {
             }
             if !SnapshotPlace.isReachable(root.appendingPathComponent("not-yet").path) {
                 return "place: a new folder on this Mac looked unreachable"
+            }
+            if SnapshotPlace.acceptsVolume(internalVolume: false, localVolume: true) != true {
+                return "place: an external drive was refused"
+            }
+            if SnapshotPlace.acceptsVolume(internalVolume: true, localVolume: true) {
+                return "place: the internal drive was accepted"
+            }
+            if SnapshotPlace.acceptsVolume(internalVolume: false, localVolume: false) {
+                return "place: a network volume was accepted"
+            }
+            if SnapshotPlace.acceptsVolume(internalVolume: nil, localVolume: true) {
+                return "place: an unknown drive was accepted"
+            }
+            if SnapshotPlace.isExternalDrive(root) {
+                return "place: a folder on this Mac was treated as an external drive"
             }
             return nil
         } catch {
@@ -4330,6 +4348,24 @@ enum SelfTest {
             if nested.first(where: { $0.path == "sub/nested/c.txt" })?.change != "changed" {
                 return "open: nested file was \(nested.map { "\($0.path) \($0.change)" })"
             }
+            let topLater = try Vault.listDirectory(vault, second.id, "")
+            if topLater.contains(where: { $0.path == "sub/b.txt" || $0.path == "sub/nested/c.txt" }) {
+                return "open: a changed folder listed its contents"
+            }
+            if topLater.first(where: { $0.path == "sub" })?.change != "same"
+                || topLater.first(where: { $0.path == "sub" })?.contents != "changed" {
+                return "open: the folder around a changed file was \(topLater.map { "\($0.path) \($0.change) \($0.contents)" })"
+            }
+            if topLater.first(where: { $0.path == "empty" })?.contents != "" {
+                return "open: an unchanged folder was marked"
+            }
+            let subEdited = try Vault.listDirectory(vault, second.id, "sub")
+            if subEdited.first(where: { $0.path == "sub/nested" })?.contents != "changed" {
+                return "open: the nested folder was not marked"
+            }
+            if subEdited.contains(where: { $0.path == "sub/nested/c.txt" }) {
+                return "open: the nested folder was read with its parent"
+            }
             try FileManager.default.removeItem(at: source.appendingPathComponent("sub/b.txt"))
             guard let third = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
                 return "open: the removed snapshot was empty"
@@ -4340,6 +4376,13 @@ enum SelfTest {
             }
             if subLater.first(where: { $0.path == "sub/nested" }) == nil {
                 return "open: nested folder was missing"
+            }
+            if subLater.first(where: { $0.path == "sub/nested" })?.contents != "" {
+                return "open: an unchanged nested folder was marked"
+            }
+            let topRemoved = try Vault.listDirectory(vault, third.id, "")
+            if topRemoved.first(where: { $0.path == "sub" })?.contents != "changed" {
+                return "open: a folder with a removed file was not marked"
             }
             let found = try Vault.findEntries(vault, third.id, "c.txt")
             if !found.rows.contains(where: { $0.path == "sub/nested/c.txt" }) {
@@ -4451,6 +4494,109 @@ enum SelfTest {
         }
     }
 
+    /// A typed name is the one in the list. A blank name keeps the folder's own name.
+    private static func testAFolderCanBeNamedWhenItIsAdded() -> String? {
+        if FolderSetup.displayName("  ", fallback: "Downloads") != "Downloads" {
+            return "name: a blank name did not keep the folder name"
+        }
+        if FolderSetup.displayName("Scripts", fallback: "Downloads") != "Scripts" {
+            return "name: a typed name was not kept"
+        }
+        if FolderSetup.displayName("  Notes  ", fallback: "Downloads") != "Notes" {
+            return "name: spaces around the name stayed"
+        }
+        if FolderSetup.displayName("a/b:c\\d", fallback: "Downloads") != "a-b-c-d" {
+            return "name: a slash stayed in the name"
+        }
+        if FolderSetup.displayName("", fallback: "") != "Folder" {
+            return "name: an empty folder had no name"
+        }
+        if FolderSetup.displayName("\u{0}", fallback: "Downloads") != "Downloads" {
+            return "name: a blank control name was stored"
+        }
+        let named = FolderSetup.result(
+            typedName: "Scripts",
+            diskName: "Downloads",
+            folders: ["Cache", "notes"],
+            excluded: ["Cache"]
+        )
+        if named.name != "Scripts" {
+            return "name: the setup name was \(named.name)"
+        }
+        if !named.skipNames.contains("Cache") {
+            return "name: the skip list dropped Cache"
+        }
+        let blank = FolderSetup.result(typedName: "   ", diskName: "Downloads", folders: [], excluded: [])
+        if blank.name != "Downloads" {
+            return "name: a blank setup name was \(blank.name)"
+        }
+        if SnapshotPlace.folderName(named.name) != "Scripts.chronicle" {
+            return "name: the snapshot folder was \(SnapshotPlace.folderName(named.name))"
+        }
+        if named.chunk != .standard {
+            return "name: the default chunk size moved"
+        }
+        return nil
+    }
+
+    /// 8 / 32 / 128 KB stays the default. 16 / 64 / 256 KB is chosen once, when the folder is created.
+    private static func testANewFolderCanUseLargerChunks() -> String? {
+        if ChunkParams.standard != ChunkParams(min: 8192, avgBits: 15, max: 131072, window: 32) {
+            return "chunk: the default sizes moved"
+        }
+        if ChunkParams.larger != ChunkParams(min: 16384, avgBits: 16, max: 262144, window: 32) {
+            return "chunk: the larger sizes were not double"
+        }
+        let other = ChunkParams(min: 64, avgBits: 8, max: 128, window: 16)
+        let rejected = FolderSetup.result(typedName: "Scripts", diskName: "Downloads", folders: [], excluded: [], chunk: other)
+        if rejected.chunk != .standard {
+            return "chunk: an unknown size was stored"
+        }
+        let chosen = FolderSetup.result(typedName: "Scripts", diskName: "Downloads", folders: [], excluded: [], chunk: .larger)
+        if chosen.chunk != .larger {
+            return "chunk: setup dropped the larger size"
+        }
+        let bytes = randomData(count: 512 * 1024, seed: 21)
+        guard let small = try? Chunker.split(bytes), let big = try? Chunker.split(bytes, params: .larger) else {
+            return "chunk: split threw"
+        }
+        if small.map({ Digest.sha256($0) }) == big.map({ Digest.sha256($0) }) {
+            return "chunk: the larger sizes cut the same way"
+        }
+        for part in big.dropLast() where part.count < ChunkParams.larger.min || part.count > ChunkParams.larger.max {
+            return "chunk: a larger piece was \(part.count)"
+        }
+        if let tail = big.last, tail.isEmpty || tail.count > ChunkParams.larger.max {
+            return "chunk: the tail was \(tail.count)"
+        }
+        let root = temp("wide-chunks")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try bytes.write(to: source.appendingPathComponent("blob"))
+            try Vault.prepare(vault: vault, source: source, name: "Scripts", skipNames: [], chunk: .larger)
+            try Vault.prepare(vault: vault, source: source, name: "Scripts", skipNames: [], chunk: .standard)
+            if try Vault.config(vault).chunk != .larger {
+                return "chunk: a second prepare replaced the size"
+            }
+            guard let snap = try Vault.snapshot(source: source, vault: vault, label: "", reason: "first", verify: false) else {
+                return "chunk: snapshot was empty"
+            }
+            guard let file = snap.files.first(where: { $0.path == "blob" }) else {
+                return "chunk: the file was not stored"
+            }
+            let expected = big.map { Digest.sha256($0) }
+            if file.chunks != expected {
+                return "chunk: the snapshot did not use the larger cuts"
+            }
+        } catch {
+            return "chunk: \(error.localizedDescription)"
+        }
+        return nil
+    }
+
     /// Add Folder writes the skip list before the first snapshot, so a dot folder is never read.
     private static func testSetupLeavesOutAFolderBeforeTheFirstSnapshot() -> String? {
         let added = FolderSetup.skipNames(
@@ -4473,7 +4619,8 @@ enum SelfTest {
         if FolderSetup.matching([".SynologyWorkingDirectory", "notes"], query: "synology") != [".SynologyWorkingDirectory"] {
             return "setup: the filter missed the dot folder"
         }
-        if FolderSetup.folders(in: URL(fileURLWithPath: "/no/such/chronicle-setup")).unreadable != true {
+        let missing = FolderSetup.folders(in: URL(fileURLWithPath: "/no/such/chronicle-setup"))
+        if missing.unreadable != true || !missing.names.isEmpty || !missing.files.isEmpty {
             return "setup: a missing folder looked readable"
         }
 
@@ -4509,6 +4656,9 @@ enum SelfTest {
             let wantedFolders = [".SynologyWorkingDirectory", ".git", "Cache", "Projects", "notes", "real"]
             if listing.names != wantedFolders {
                 return "setup: listed \(listing.names)"
+            }
+            if !listing.files.isEmpty {
+                return "setup: a visible file was listed \(listing.files)"
             }
             let excluded = Set(wantedFolders.filter { VaultConfig.defaultSkip.contains($0) }).union([".SynologyWorkingDirectory", "Cache"])
             let skip = FolderSetup.skipNames(folders: listing.names, excluded: excluded)
@@ -4592,6 +4742,144 @@ enum SelfTest {
             }
         } catch {
             return "setup: \(error.localizedDescription)"
+        }
+        return nil
+    }
+
+    /// Hidden folders and hidden files start left out only in the home folder.
+    /// The same name deeper inside stays. Clearing one stores it. A checked file does not hide the next folder.
+    private static func testSetupLeavesOutAHiddenFile() -> String? {
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        if !FolderSetup.isHomeRoot(home) || !FolderSetup.isHomeRoot(URL(fileURLWithPath: NSHomeDirectory() + "/")) {
+            return "hidden: the home folder was not recognized"
+        }
+        if FolderSetup.isHomeRoot(home.appendingPathComponent("Documents")) {
+            return "hidden: a folder inside home was treated as home"
+        }
+        let root = temp("hidden-file")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        let homeVault = root.appendingPathComponent("home-vault")
+        let openVault = root.appendingPathComponent("open-vault")
+        do {
+            let link = root.appendingPathComponent("home-link")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: home)
+            if !FolderSetup.isHomeRoot(link) {
+                return "hidden: a link to home was not recognized"
+            }
+            if FolderSetup.isHomeRoot(source) {
+                return "hidden: another folder was treated as home"
+            }
+            try FileManager.default.createDirectory(at: source.appendingPathComponent(".ssh"), withIntermediateDirectories: true)
+            try Data("key".utf8).write(to: source.appendingPathComponent(".ssh/id"))
+            try FileManager.default.createDirectory(at: source.appendingPathComponent("Projects/.ssh"), withIntermediateDirectories: true)
+            try Data("nested-key".utf8).write(to: source.appendingPathComponent("Projects/.ssh/id"))
+            try Data("nested".utf8).write(to: source.appendingPathComponent("Projects/.zshrc"))
+            try Data("note".utf8).write(to: source.appendingPathComponent("Projects/note.txt"))
+            try FileManager.default.createDirectory(at: source.appendingPathComponent("After"), withIntermediateDirectories: true)
+            try Data("next".utf8).write(to: source.appendingPathComponent("After/next.txt"))
+            try Data("rc".utf8).write(to: source.appendingPathComponent(".zshrc"))
+            try Data("store".utf8).write(to: source.appendingPathComponent(".DS_Store"))
+            try Data("visible".utf8).write(to: source.appendingPathComponent("keep.txt"))
+            try FileManager.default.createSymbolicLink(
+                atPath: source.appendingPathComponent(".alias").path,
+                withDestinationPath: "keep.txt"
+            )
+            try FileManager.default.createSymbolicLink(
+                atPath: source.appendingPathComponent("plain-link").path,
+                withDestinationPath: "keep.txt"
+            )
+
+            let listing = FolderSetup.folders(in: source)
+            if listing.unreadable { return "hidden: the folder could not be listed" }
+            if listing.names != [".ssh", "After", "Projects"] {
+                return "hidden: folders were \(listing.names)"
+            }
+            if listing.files != [".DS_Store", ".alias", ".zshrc"] {
+                return "hidden: files were \(listing.files)"
+            }
+            let shown = FolderSetup.checklist(listing)
+            if shown != [".DS_Store", ".alias", ".ssh", ".zshrc", "After", "Projects"] {
+                return "hidden: the checklist was \(shown)"
+            }
+            let plain = FolderSetup.initialExcluded(listing)
+            if plain != [".DS_Store"] {
+                return "hidden: another folder checked \(plain.sorted())"
+            }
+            if FolderSetup.skipNames(folders: shown, excluded: plain) != VaultConfig.defaultSkip {
+                return "hidden: another folder stored a hidden name"
+            }
+            let excluded = FolderSetup.initialExcluded(listing, homeRoot: true)
+            if excluded != [".DS_Store", ".alias", ".ssh", ".zshrc"] {
+                return "hidden: the home folder checked \(excluded.sorted())"
+            }
+            let skip = FolderSetup.skipNames(folders: shown, excluded: excluded)
+            var expected = VaultConfig.defaultSkip
+            expected.append(contentsOf: [".alias", ".ssh", ".zshrc"])
+            if skip != expected {
+                return "hidden: skip names were \(skip)"
+            }
+            let opened = FolderSetup.skipNames(folders: shown, excluded: excluded.subtracting([".zshrc"]))
+            if opened.contains(".zshrc") || !opened.contains(".alias") || !opened.contains(".ssh") || !opened.contains(".DS_Store") {
+                return "hidden: clearing the file changed \(opened)"
+            }
+            let clearedStore = FolderSetup.skipNames(folders: shown, excluded: excluded.subtracting([".DS_Store"]))
+            if clearedStore.contains(".DS_Store") || !clearedStore.contains(".zshrc") || !clearedStore.contains(".ssh") {
+                return "hidden: clearing .DS_Store changed \(clearedStore)"
+            }
+
+            try Vault.prepare(vault: vault, source: source, name: "source", skipNames: VaultConfig.defaultSkip)
+            guard let other = try Vault.snapshot(source: source, vault: vault, label: "", reason: "first", verify: false) else {
+                return "hidden: the other folder was empty"
+            }
+            let otherPaths = Set(other.files.map(\.path))
+            for path in [".zshrc", ".alias", ".ssh", ".ssh/id", "Projects/.zshrc", "Projects/.ssh/id"] where !otherPaths.contains(path) {
+                return "hidden: another folder left out \(path)"
+            }
+            if otherPaths.contains(".DS_Store") {
+                return "hidden: another folder stored .DS_Store"
+            }
+
+            try Vault.prepare(vault: homeVault, source: source, name: "source", skipNames: skip)
+            guard let snap = try Vault.snapshot(source: source, vault: homeVault, label: "", reason: "first", verify: false) else {
+                return "hidden: snapshot was empty"
+            }
+            let paths = Set(snap.files.map(\.path))
+            let kept = [
+                "keep.txt", "plain-link",
+                "Projects", "Projects/.zshrc", "Projects/note.txt", "Projects/.ssh", "Projects/.ssh/id",
+                "After", "After/next.txt",
+            ]
+            for path in kept where !paths.contains(path) {
+                return "hidden: \(path) was missing from \(paths.sorted())"
+            }
+            for path in [".zshrc", ".DS_Store", ".alias", ".ssh", ".ssh/id"] where paths.contains(path) {
+                return "hidden: \(path) was stored"
+            }
+            if !snap.skipped.contains(".zshrc") || !snap.skipped.contains(".alias") || !snap.skipped.contains(".ssh") {
+                return "hidden: the checked name was not recorded in \(snap.skipped)"
+            }
+            if snap.skipped.contains("Projects/.zshrc") || snap.skipped.contains("Projects/.ssh") || snap.skipped.contains("After") || snap.skipped.contains(".ssh/id") {
+                return "hidden: a nested name or the next folder was left out"
+            }
+
+            try Vault.prepare(vault: openVault, source: source, name: "source", skipNames: opened)
+            guard let stored = try Vault.snapshot(source: source, vault: openVault, label: "", reason: "first", verify: false) else {
+                return "hidden: the cleared file was not snapshotted"
+            }
+            let openPaths = Set(stored.files.map(\.path))
+            if !openPaths.contains(".zshrc") {
+                return "hidden: a cleared file was still left out"
+            }
+            if openPaths.contains(".alias") || openPaths.contains(".DS_Store") || openPaths.contains(".ssh") || openPaths.contains(".ssh/id") {
+                return "hidden: clearing one file stored the others"
+            }
+            if !openPaths.contains("Projects/.zshrc") || !openPaths.contains("Projects/.ssh/id") || !openPaths.contains("After/next.txt") {
+                return "hidden: clearing a file dropped a nested copy or the next folder"
+            }
+        } catch {
+            return "hidden: \(error.localizedDescription)"
         }
         return nil
     }

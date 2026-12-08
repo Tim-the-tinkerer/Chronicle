@@ -181,29 +181,38 @@ struct ContentView: View {
                     .buttonStyle(ChronicleButtonStyle(kind: .secondary))
                     .disabled(model.busy || model.selectedLibrary == nil)
             }
-            List(selection: $model.selectedSnapshotID) {
-                ForEach(versionDays) { day in
-                    if day.opensFlat {
-                        if day.showsHeader {
-                            Section {
-                                versionRows(day)
-                            } header: {
-                                dayLabel(day)
+            Group {
+                if model.summaries.isEmpty {
+                    Text(model.listingVersions ? "Reading versions…" : "No versions yet.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.muted)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(selection: $model.selectedSnapshotID) {
+                        ForEach(versionDays) { day in
+                            if day.opensFlat {
+                                if day.showsHeader {
+                                    Section {
+                                        versionRows(day)
+                                    } header: {
+                                        dayLabel(day)
+                                    }
+                                } else {
+                                    versionRows(day)
+                                }
+                            } else {
+                                DisclosureGroup(isExpanded: expanded(day.id)) {
+                                    versionRows(day)
+                                } label: {
+                                    dayLabel(day)
+                                }
                             }
-                        } else {
-                            versionRows(day)
-                        }
-                    } else {
-                        DisclosureGroup(isExpanded: expanded(day.id)) {
-                            versionRows(day)
-                        } label: {
-                            dayLabel(day)
                         }
                     }
+                    .listStyle(.inset)
+                    .scrollContentBackground(.hidden)
                 }
             }
-            .listStyle(.inset)
-            .scrollContentBackground(.hidden)
             .onChange(of: model.selection) { _ in
                 expandedDays = []
                 thinningOpen = false
@@ -542,6 +551,9 @@ struct ContentView: View {
 
     private func detailLine(_ row: BrowserRow) -> String {
         if row.kind == "dir" {
+            if row.change == "same" && row.contents == "changed" {
+                return "\(row.path)  ·  changed contents"
+            }
             return "\(row.path)  ·  \(Self.word(row.change)) folder"
         }
         if row.change == "carried" {
@@ -553,10 +565,13 @@ struct ContentView: View {
         return "\(row.path)  ·  \(Self.word(row.change))  ·  \(row.chunkCount) chunks  ·  \(ByteText.string(row.newBytes)) new since the previous version"
     }
 
-    /// A folder that did not change has no SAME badge. A file that did not change still does.
+    /// A folder that did not change has no SAME badge. A folder with changed contents says so before it is opened.
+    /// A file that did not change still does.
     private static func badgeText(_ row: BrowserRow?) -> String {
         guard let row else { return "" }
-        if row.kind == "dir" && row.change == "same" { return "" }
+        if row.kind == "dir" && row.change == "same" {
+            return row.contents == "changed" ? badge("changed") : ""
+        }
         return badge(row.change)
     }
 
@@ -582,6 +597,14 @@ struct ContentView: View {
         }
     }
 
+    private static func badgeColor(_ row: BrowserRow?) -> Color {
+        guard let row else { return Theme.muted }
+        if row.kind == "dir" && row.change == "same" && row.contents == "changed" {
+            return color("changed")
+        }
+        return color(row.change)
+    }
+
     private static func color(_ change: String) -> Color {
         switch change {
         case "added": return Theme.green
@@ -600,7 +623,7 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 Text(ContentView.badgeText(row))
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(row.map { ContentView.color($0.change) } ?? Theme.muted)
+                    .foregroundStyle(ContentView.badgeColor(row))
                     .frame(width: 58, alignment: .leading)
                 Text(name)
                     .font(.system(size: 12, design: .monospaced))

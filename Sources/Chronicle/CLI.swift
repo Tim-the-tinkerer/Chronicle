@@ -6,7 +6,7 @@ enum CLI {
     \(AppInfo.author) — \(AppInfo.github)
 
     Each version stores only what changed. History lives in a vault you name.
-    The watched folder is only read.
+    The watched folder is only read. Snapshots are stored on an external drive.
 
     Usage:
       Chronicle                              Launch the app
@@ -28,7 +28,7 @@ enum CLI {
     --verify reads every file. An automatic version is kept when a file, link, or directory changed. A directory's modification time alone does not count.
     verify reads every version file, then checks every stored chunk and names the versions a missing or damaged chunk affects.
     Skipped names: \(VaultConfig.defaultSkip.joined(separator: ", ")).
-    Add Folder can leave out more folders, including a name that starts with a dot, before the first snapshot. That list is stored in the vault.
+    Add Folder can name the folder, and can add several at once. It can choose 16 / 64 / 256 KB chunks instead of 8 / 32 / 128 KB. That choice is stored with the folder. It can leave out more folders, including a name that starts with a dot, and the hidden files beside them, before the first snapshot. In the home folder, hidden folders and hidden files start left out. That default is only for the home folder. A checked file is only that top-level file. That list is stored in the vault.
     """
 
     static func run(_ args: [String]) -> Never {
@@ -38,6 +38,10 @@ enum CLI {
             case "snapshot":
                 let source = try argv.require("--source")
                 let vault = try argv.require("--vault")
+                let vaultURL = URL(fileURLWithPath: vault)
+                if SnapshotPlace.isReachable(vaultURL.path), !SnapshotPlace.isExternalDrive(vaultURL) {
+                    throw ChronicleError.fail("Chronicle keeps snapshots on an external drive.")
+                }
                 let snap = try Vault.snapshot(
                     source: URL(fileURLWithPath: source),
                     vault: URL(fileURLWithPath: vault),

@@ -2,8 +2,8 @@ import Foundation
 
 enum AppInfo {
     static let name = "Chronicle"
-    static let version = "1.0.41"
-    static let build = "42"
+    static let version = "1.0.48"
+    static let build = "49"
     static let bundleID = "com.tim.chronicle"
     static let format = "CHRONICLE/1"
     static let tagline = "A personal time machine"

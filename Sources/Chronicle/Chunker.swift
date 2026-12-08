@@ -42,7 +42,10 @@ struct ChunkParams: Codable, Equatable {
     var max: Int
     var window: Int
 
+    /// 8 KB minimum, about 32 KB average, 128 KB maximum.
     static let standard = ChunkParams(min: 8 * 1024, avgBits: 15, max: 128 * 1024, window: 32)
+    /// Twice those sizes. The hash window stays 32, so only the cut thresholds change.
+    static let larger = ChunkParams(min: 16 * 1024, avgBits: 16, max: 256 * 1024, window: 32)
 
     var mask: UInt64 {
         if avgBits <= 0 { return 0 }

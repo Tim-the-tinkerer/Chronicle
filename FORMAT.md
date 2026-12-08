@@ -39,7 +39,7 @@ Optional. Absent until thinning removes a version. Not required to restore.
 
 Chunk parameters are fixed for the life of the vault. A later snapshot uses the stored parameters, so identical bytes keep the same cuts.
 
-A usual name on `skipNames` is omitted wherever it appears. A name Add Folder adds is only that top-level folder. When the omitted name is a directory, its contents are omitted too. A skipped file is omitted alone and does not hide the rest of its folder. Symlinks are stored as the link text and are not followed. A later snapshot uses the stored list.
+A usual name on `skipNames` is omitted wherever it appears. A name Add Folder adds is only that top-level folder or file. Hidden files directly inside the folder are listed when it is created. When that folder is the home directory, hidden folders and hidden files start left out. Another folder does not. When the omitted name is a directory, its contents are omitted too. A skipped file is omitted alone and does not hide the rest of its folder. Symlinks are stored as the link text and are not followed. A later snapshot uses the stored list.
 
 ## Snapshot
 
@@ -141,7 +141,7 @@ State starts at 0 at the first byte of each chunk. For each byte `b`:
 
 The chunk ends on the byte that makes the length equal `max`, or makes the length at least `min` and `state & mask == 0`. That byte is included. The next chunk starts on the next byte with state 0.
 
-`mask` is `(1 << avgBits) - 1`. The standard parameters are min 8192, avgBits 15, max 131072, window 32. A file shorter than the minimum, including an empty file, is one chunk or none.
+`mask` is `(1 << avgBits) - 1`. The standard parameters are min 8192, avgBits 15, max 131072, window 32. A folder can instead be created with min 16384, avgBits 16, max 262144, window 32. That choice is written into `vault.json` before the first snapshot and is not changed later. The gear table is the same either way. A file shorter than the minimum, including an empty file, is one chunk or none.
 
 ## Restore
 

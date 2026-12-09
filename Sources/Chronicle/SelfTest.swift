@@ -18,7 +18,7 @@ enum SelfTest {
             testGarbageCollectsOrphans,
             testDamagedChunk,
             testOverwriteWaitsUntilTheRestoreSucceeds,
-            testAFailedReplaceLeavesTheFolder,
+            testAFolderIsNotReplacedByAFile,
             testALockedFileComesBackLocked,
             testANewUnreadableFolderIsNotStoredEmpty,
             testRestoreDirectoryWritesTheFolder,
@@ -538,50 +538,102 @@ enum SelfTest {
         }
     }
 
-    /// Replacing a folder succeeds only after the file is in place. A blocked replace
-    /// leaves the original folder beside the destination.
-    private static func testAFailedReplaceLeavesTheFolder() -> String? {
+    /// A folder is not replaced by a restored file, and a file is not removed to make a folder.
+    private static func testAFolderIsNotReplacedByAFile() -> String? {
         let root = temp("replace-dir")
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("source")
         let vault = root.appendingPathComponent("vault")
-        let dest = root.appendingPathComponent("note.txt")
         do {
-            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: source.appendingPathComponent("sub"), withIntermediateDirectories: true)
             try Data("saved".utf8).write(to: source.appendingPathComponent("note.txt"))
+            try Data("inner".utf8).write(to: source.appendingPathComponent("sub/a.txt"))
             guard let snap = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
                 return "replace-dir: no version"
             }
-            try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
-            try Data("gone".utf8).write(to: dest.appendingPathComponent("old.txt"))
-            try Vault.restoreFile(vault: vault, snapshot: snap.id, path: "note.txt", dest: dest, allowInsideSource: false)
-            if try Data(contentsOf: dest) != Data("saved".utf8) {
-                return "replace-dir: the file did not replace the folder"
-            }
-            if try leftovers(root) {
-                return "replace-dir: the old folder was left behind"
-            }
-            try FileManager.default.removeItem(at: dest)
+            let dest = root.appendingPathComponent("note.txt")
             try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
             try Data("precious".utf8).write(to: dest.appendingPathComponent("keep-me.txt"))
-            Vault.fault = .blockingRestoredReplace
-            defer { Vault.fault = nil }
             do {
                 try Vault.restoreFile(vault: vault, snapshot: snap.id, path: "note.txt", dest: dest, allowInsideSource: false)
-                return "replace-dir: the blocked replace succeeded"
+                return "replace-dir: a folder was replaced with a file"
             } catch {
-                if !error.localizedDescription.contains("could not be put in place") {
+                if error.localizedDescription != "A folder is where that file should be." {
                     return "replace-dir: \(error.localizedDescription)"
                 }
             }
-            let names = try FileManager.default.contentsOfDirectory(atPath: root.path)
-            let asides = names.filter { $0.hasPrefix(".chronicle-restore-") }
-            if asides.count != 1 {
-                return "replace-dir: aside count \(asides.count)"
+            if try Data(contentsOf: dest.appendingPathComponent("keep-me.txt")) != Data("precious".utf8) {
+                return "replace-dir: the folder was deleted"
             }
-            let kept = root.appendingPathComponent(asides[0]).appendingPathComponent("keep-me.txt")
-            if try Data(contentsOf: kept) != Data("precious".utf8) {
-                return "replace-dir: the original folder was deleted"
+            var info = stat()
+            if lstat(dest.path, &info) != 0 || info.st_mode & S_IFMT != S_IFDIR {
+                return "replace-dir: the destination is no longer a folder"
+            }
+            if try leftovers(root) {
+                return "replace-dir: a temporary file was left behind"
+            }
+            let tree = root.appendingPathComponent("tree")
+            try FileManager.default.createDirectory(at: tree.appendingPathComponent("note.txt"), withIntermediateDirectories: true)
+            try Data("precious".utf8).write(to: tree.appendingPathComponent("note.txt/keep-me.txt"))
+            do {
+                try Vault.restore(vault: vault, snapshot: snap.id, dest: tree, allowInsideSource: false)
+                return "replace-dir: restore replaced a folder"
+            } catch {
+                if error.localizedDescription != "A folder is where that file should be." {
+                    return "replace-dir: restore \(error.localizedDescription)"
+                }
+            }
+            if try Data(contentsOf: tree.appendingPathComponent("note.txt/keep-me.txt")) != Data("precious".utf8) {
+                return "replace-dir: restore deleted the folder"
+            }
+            if try leftovers(tree) {
+                return "replace-dir: restore left a temporary file"
+            }
+            let blocked = root.appendingPathComponent("blocked")
+            try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+            try Data("blocker".utf8).write(to: blocked.appendingPathComponent("sub"))
+            do {
+                try Vault.restore(vault: vault, snapshot: snap.id, dest: blocked, allowInsideSource: false)
+                return "replace-dir: a blocking file was removed"
+            } catch {
+                if error.localizedDescription != "A file is where a folder should be." {
+                    return "replace-dir: blocker \(error.localizedDescription)"
+                }
+            }
+            if try Data(contentsOf: blocked.appendingPathComponent("sub")) != Data("blocker".utf8) {
+                return "replace-dir: the blocking file was changed"
+            }
+            let notes = root.appendingPathComponent("notes")
+            try FileManager.default.createDirectory(at: notes.appendingPathComponent("a.txt"), withIntermediateDirectories: true)
+            try Data("precious".utf8).write(to: notes.appendingPathComponent("a.txt/keep-me.txt"))
+            do {
+                try Vault.restoreDirectory(vault: vault, snapshot: snap.id, path: "sub", dest: notes, allowInsideSource: false)
+                return "replace-dir: restore-dir replaced a folder"
+            } catch {
+                if error.localizedDescription != "A folder is where that file should be." {
+                    return "replace-dir: dir \(error.localizedDescription)"
+                }
+            }
+            if try Data(contentsOf: notes.appendingPathComponent("a.txt/keep-me.txt")) != Data("precious".utf8) {
+                return "replace-dir: restore-dir deleted the folder"
+            }
+            try Data("blocker".utf8).write(to: root.appendingPathComponent("parent"))
+            do {
+                try Vault.restoreFile(
+                    vault: vault,
+                    snapshot: snap.id,
+                    path: "note.txt",
+                    dest: root.appendingPathComponent("parent/note.txt"),
+                    allowInsideSource: false
+                )
+                return "replace-dir: a file was removed to make a folder"
+            } catch {
+                if error.localizedDescription != "A file is where a folder should be." {
+                    return "replace-dir: parent \(error.localizedDescription)"
+                }
+            }
+            if try Data(contentsOf: root.appendingPathComponent("parent")) != Data("blocker".utf8) {
+                return "replace-dir: the parent file was changed"
             }
             return nil
         } catch {
@@ -1742,6 +1794,24 @@ enum SelfTest {
             }
             if SnapshotPlace.isExternalDrive(root) {
                 return "place: a folder on this Mac was treated as an external drive"
+            }
+            if SnapshotPlace.acceptsNetwork(internalVolume: false, localVolume: false) != true {
+                return "place: a network share was refused"
+            }
+            if SnapshotPlace.acceptsNetwork(internalVolume: false, localVolume: true) {
+                return "place: an external drive was treated as a network share"
+            }
+            if SnapshotPlace.acceptsNetwork(internalVolume: true, localVolume: false) {
+                return "place: an internal drive was treated as a network share"
+            }
+            if SnapshotPlace.acceptsNetwork(internalVolume: nil, localVolume: false) {
+                return "place: an unknown drive was treated as a network share"
+            }
+            if SnapshotPlace.isNetworkShare(root) {
+                return "place: a folder on this Mac was treated as a network share"
+            }
+            if SnapshotPlace.holdsSnapshots(root) {
+                return "place: a folder on this Mac was accepted for snapshots"
             }
             return nil
         } catch {

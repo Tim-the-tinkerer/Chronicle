@@ -145,6 +145,7 @@ final class AppModel: ObservableObject {
     private let snapshotCancel = SnapshotCancel()
     private let defaultsKey = "chronicle.library"
     private let snapshotRootKey = "chronicle.snapshotRoot"
+    private let networkRootKey = "chronicle.networkRoot"
     private let checksKey = "chronicle.checks"
     private let dailyKey = "chronicle.dailyRead"
     private let paceKey = "chronicle.pace"
@@ -458,22 +459,42 @@ final class AppModel: ObservableObject {
         guard let answer = askWhere(moving: false, several: picked.count > 1) else { return }
         let chosen: URL?
         let flags: (isVolume: Bool, isEmpty: Bool, isVault: Bool)?
+        let networkChoice: Bool
         switch answer {
         case .remembered(let root):
-            if !SnapshotPlace.isExternalDrive(root) {
-                banner = "Chronicle keeps snapshots on an external drive."
+            if let reason = rejectedPlace(root, network: false) {
+                banner = reason
                 return
             }
             chosen = nil
             flags = nil
+            networkChoice = false
+        case .rememberedNetwork(let root):
+            if let reason = rejectedPlace(root, network: true) {
+                banner = reason
+                return
+            }
+            chosen = nil
+            flags = nil
+            networkChoice = true
         case .choose:
-            guard let place = pickSnapshotFolder() else { return }
-            if !SnapshotPlace.isExternalDrive(place) {
-                banner = "Chronicle keeps snapshots on an external drive."
+            guard let place = pickSnapshotFolder(network: false) else { return }
+            if let reason = rejectedPlace(place, network: false) {
+                banner = reason
                 return
             }
             chosen = place
             flags = folderFlags(place)
+            networkChoice = false
+        case .chooseNetwork:
+            guard let place = pickSnapshotFolder(network: true) else { return }
+            if let reason = rejectedPlace(place, network: true) {
+                banner = reason
+                return
+            }
+            chosen = place
+            flags = folderFlags(place)
+            networkChoice = true
         }
         // An empty folder is the vault when one library is added. Several libraries each get a folder inside it.
         let nestInEmptyFolder = picked.count > 1 && flags?.isEmpty == true && flags?.isVolume != true
@@ -491,7 +512,7 @@ final class AppModel: ObservableObject {
             let name = setup.name
             let vault: URL
             switch answer {
-            case .remembered(let root):
+            case .remembered(let root), .rememberedNetwork(let root):
                 let child = SnapshotPlace.child(in: root, name: name)
                 if let reason = placementProblem(child, source: sourceURL, current: nil) {
                     problem = reason
@@ -501,7 +522,7 @@ final class AppModel: ObservableObject {
                     continue
                 }
                 vault = child
-            case .choose:
+            case .choose, .chooseNetwork:
                 guard let chosen, let flags else { continue }
                 do {
                     vault = try SnapshotPlace.locate(
@@ -567,7 +588,8 @@ final class AppModel: ObservableObject {
             return
         }
         if let rememberedRoot {
-            UserDefaults.standard.set(rememberedRoot.path, forKey: snapshotRootKey)
+            let key = networkChoice ? networkRootKey : snapshotRootKey
+            UserDefaults.standard.set(rememberedRoot.path, forKey: key)
         }
         saveLibraries()
         UserDefaults.standard.set(last.id, forKey: defaultsKey)
@@ -668,7 +690,7 @@ final class AppModel: ObservableObject {
             completion?()
             return
         }
-        if !SnapshotPlace.isExternalDrive(URL(fileURLWithPath: library.vault)) {
+        if !SnapshotPlace.holdsSnapshots(URL(fileURLWithPath: library.vault)) {
             banner = "Chronicle keeps snapshots on an external drive."
             completion?()
             return
@@ -1507,9 +1529,10 @@ final class AppModel: ObservableObject {
         let current = URL(fileURLWithPath: library.vault, isDirectory: true)
         let dest: URL
         switch answer {
-        case .remembered(let root):
-            if !SnapshotPlace.isExternalDrive(root) {
-                banner = "Chronicle keeps snapshots on an external drive."
+        case .remembered(let root), .rememberedNetwork(let root):
+            let network = isNetworkChoice(answer)
+            if let reason = rejectedPlace(root, network: network) {
+                banner = reason
                 return
             }
             let child = SnapshotPlace.child(in: root, name: library.name)
@@ -1518,10 +1541,11 @@ final class AppModel: ObservableObject {
                 return
             }
             dest = child
-        case .choose:
-            guard let picked = pickSnapshotFolder() else { return }
-            if !SnapshotPlace.isExternalDrive(picked) {
-                banner = "Chronicle keeps snapshots on an external drive."
+        case .choose, .chooseNetwork:
+            let network = isNetworkChoice(answer)
+            guard let picked = pickSnapshotFolder(network: network) else { return }
+            if let reason = rejectedPlace(picked, network: network) {
+                banner = reason
                 return
             }
             let flags = folderFlags(picked)
@@ -1546,7 +1570,7 @@ final class AppModel: ObservableObject {
                 isVolume: flags.isVolume,
                 isEmpty: flags.isEmpty
             )
-            UserDefaults.standard.set(root.path, forKey: snapshotRootKey)
+            UserDefaults.standard.set(root.path, forKey: network ? networkRootKey : snapshotRootKey)
         }
         if samePlace(dest, current) {
             banner = "Snapshots are already stored there."
@@ -1797,48 +1821,58 @@ final class AppModel: ObservableObject {
 
     private enum PlaceAnswer {
         case remembered(URL)
+        case rememberedNetwork(URL)
         case choose
+        case chooseNetwork
     }
 
+    /// The first button is the external drive. A network share is never that button.
     private func askWhere(moving: Bool, several: Bool = false) -> PlaceAnswer? {
         let alert = NSAlert()
         alert.messageText = moving
             ? "Where should these snapshots move?"
             : "Where should Chronicle keep the snapshots?"
         alert.informativeText = moving
-            ? "The history moves to an external drive. The watched folder stays where it is."
+            ? "The history moves to an external drive. A network share is a separate choice. The watched folder stays where it is."
             : several
-                ? "Chronicle keeps each history on an external drive. Each watched folder gets its own history there."
-                : "Chronicle keeps the history on an external drive. The watched folder stays where it is."
-        if let remembered = rememberedRootURL() {
-            alert.addButton(withTitle: "On \(placeTitle(remembered))")
+                ? "Chronicle keeps each history on an external drive. A network share is a separate choice. Each watched folder gets its own history there."
+                : "Chronicle keeps the history on an external drive. A network share is a separate choice. The watched folder stays where it is."
+        let drive = rememberedRootURL()
+        let share = rememberedNetworkURL()
+        var actions: [PlaceAnswer] = []
+        if let drive {
+            alert.addButton(withTitle: "On \(placeTitle(drive))")
+            actions.append(.remembered(drive))
             alert.addButton(withTitle: "Choose Drive…")
-            alert.addButton(withTitle: "Cancel")
-            alert.buttons[2].keyEquivalent = "\u{1b}"
-            switch alert.runModal() {
-            case .alertFirstButtonReturn: return .remembered(remembered)
-            case .alertSecondButtonReturn: return .choose
-            default: return nil
-            }
+            actions.append(.choose)
+        } else {
+            alert.addButton(withTitle: "Choose Drive…")
+            actions.append(.choose)
         }
-        alert.addButton(withTitle: "Choose Drive…")
+        if let share {
+            alert.addButton(withTitle: "On \(placeTitle(share))")
+            actions.append(.rememberedNetwork(share))
+        }
+        alert.addButton(withTitle: "Choose Network Share…")
+        actions.append(.chooseNetwork)
         alert.addButton(withTitle: "Cancel")
-        alert.buttons[1].keyEquivalent = "\u{1b}"
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return .choose
-        default: return nil
-        }
+        alert.buttons[actions.count].keyEquivalent = "\u{1b}"
+        let response = alert.runModal()
+        let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        guard index >= 0, index < actions.count else { return nil }
+        return actions[index]
     }
 
     private func rememberDefaultOnly() {
         guard let answer = askWhere(moving: false) else { return }
         switch answer {
-        case .remembered:
+        case .remembered, .rememberedNetwork:
             banner = "New folders will keep their history there."
-        case .choose:
-            guard let picked = pickSnapshotFolder() else { return }
-            if !SnapshotPlace.isExternalDrive(picked) {
-                banner = "Chronicle keeps snapshots on an external drive."
+        case .choose, .chooseNetwork:
+            let network = isNetworkChoice(answer)
+            guard let picked = pickSnapshotFolder(network: network) else { return }
+            if let reason = rejectedPlace(picked, network: network) {
+                banner = reason
                 return
             }
             let flags = folderFlags(picked)
@@ -1851,23 +1885,45 @@ final class AppModel: ObservableObject {
                 isVolume: flags.isVolume,
                 isEmpty: flags.isEmpty
             )
-            UserDefaults.standard.set(root.path, forKey: snapshotRootKey)
+            UserDefaults.standard.set(root.path, forKey: network ? networkRootKey : snapshotRootKey)
             banner = "New folders will keep their history in \(root.path)."
         }
     }
 
-    private func pickSnapshotFolder() -> URL? {
+    private func pickSnapshotFolder(network: Bool) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "Store Here"
-        panel.message = "Choose a folder on an external drive. The watched folder is not moved."
-        if let remembered = rememberedRootURL() {
-            panel.directoryURL = remembered
+        panel.message = network
+            ? "Choose a folder on a network share. The watched folder is not moved."
+            : "Choose a folder on an external drive. The watched folder is not moved."
+        if network, let share = rememberedNetworkURL() {
+            panel.directoryURL = share
+        } else if let drive = rememberedRootURL() {
+            panel.directoryURL = drive
         }
         guard panel.runModal() == .OK else { return nil }
         return panel.url
+    }
+
+    private func isNetworkChoice(_ answer: PlaceAnswer) -> Bool {
+        switch answer {
+        case .rememberedNetwork, .chooseNetwork: return true
+        case .remembered, .choose: return false
+        }
+    }
+
+    /// A drive choice stays a drive. A network choice stays a network share.
+    private func rejectedPlace(_ url: URL, network: Bool) -> String? {
+        if network {
+            return SnapshotPlace.isNetworkShare(url) ? nil : "Choose a folder on a network share."
+        }
+        if SnapshotPlace.isNetworkShare(url) {
+            return "Choose Network Share for a network volume."
+        }
+        return SnapshotPlace.isExternalDrive(url) ? nil : "Chronicle keeps snapshots on an external drive."
     }
 
     private func rememberedRootURL() -> URL? {
@@ -1880,6 +1936,19 @@ final class AppModel: ObservableObject {
             return nil
         }
         guard SnapshotPlace.isExternalDrive(url) else { return nil }
+        return url
+    }
+
+    private func rememberedNetworkURL() -> URL? {
+        guard let raw = UserDefaults.standard.string(forKey: networkRootKey), !raw.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: raw, isDirectory: true)
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        if path.hasPrefix("/Volumes/") {
+            guard SnapshotPlace.isReachable(path) else { return nil }
+        } else if !FileManager.default.fileExists(atPath: path) {
+            return nil
+        }
+        guard SnapshotPlace.isNetworkShare(url) else { return nil }
         return url
     }
 

@@ -402,8 +402,6 @@ enum Vault {
         case copyingHistory
         /// Removes one copied version before the check, so the copy can look intact and still disagree.
         case droppingCopiedVersion
-        /// After a destination folder is moved aside, a folder occupies that name so the replace cannot finish.
-        case blockingRestoredReplace
     }
 
     static var fault: SnapshotFault?
@@ -909,6 +907,7 @@ enum Vault {
         }
         let destination = dest.standardizedFileURL
         try guardDestination(destination, source: snap.source, vault: vault, allowInsideSource: allowInsideSource)
+        try refuseFolder(at: destination)
         try prepareDirectory(destination.deletingLastPathComponent(), root: destination.deletingLastPathComponent())
         let store = ChunkStore(root: vault)
         if entry.kind == "link" {
@@ -3516,6 +3515,15 @@ enum Vault {
             throw ChronicleError.fail("Refusing to write outside the destination.")
         }
         if dirPath == rootPath {
+            if let kind = lstatInfo(rootPath)?.kind {
+                if kind == "link" {
+                    throw ChronicleError.fail("Refusing to follow a symlink in the destination.")
+                }
+                if kind != "dir" {
+                    throw ChronicleError.fail("A file is where a folder should be.")
+                }
+                return
+            }
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             return
         }
@@ -3529,8 +3537,7 @@ enum Vault {
                     throw ChronicleError.fail("Refusing to follow a symlink in the destination.")
                 }
                 if info.st_mode & S_IFMT != S_IFDIR {
-                    try FileManager.default.removeItem(atPath: built)
-                    try FileManager.default.createDirectory(atPath: built, withIntermediateDirectories: false)
+                    throw ChronicleError.fail("A file is where a folder should be.")
                 }
             } else {
                 try FileManager.default.createDirectory(atPath: built, withIntermediateDirectories: false)
@@ -3542,6 +3549,7 @@ enum Vault {
         if entry.chunks.count != entry.lengths.count {
             throw ChronicleError.fail("\(entry.path) has a broken chunk list.")
         }
+        try refuseFolder(at: url)
         // The original stays until every chunk has been read and the copy is complete.
         let partial = temporaryRestore(url)
         var published = false
@@ -3583,6 +3591,7 @@ enum Vault {
     }
 
     private static func writeLink(_ url: URL, target: String, name: String) throws {
+        try refuseFolder(at: url)
         let partial = temporaryRestore(url)
         var published = false
         defer {
@@ -3598,38 +3607,17 @@ enum Vault {
         url.deletingLastPathComponent().appendingPathComponent(".chronicle-restore-\(UUID().uuidString)")
     }
 
+    /// A folder is never moved aside to make room for a file. Its contents stay.
+    private static func refuseFolder(at dest: URL) throws {
+        if lstatInfo(dest.path)?.kind == "dir" {
+            throw ChronicleError.fail("A folder is where that file should be.")
+        }
+    }
+
     /// Puts a finished copy in place. A file or link already there is replaced by the rename.
-    /// A directory is moved aside first and put back if that rename fails.
+    /// A directory is left as it is.
     private static func commitRestore(_ partial: URL, replacing dest: URL, name: String) throws {
-        var info = stat()
-        if lstat(dest.path, &info) != 0 {
-            try renameItem(partial, to: dest, name: name)
-            return
-        }
-        if info.st_mode & S_IFMT == S_IFDIR {
-            let aside = temporaryRestore(dest)
-            try renameItem(dest, to: aside, name: name)
-            if consumeFault(.blockingRestoredReplace) {
-                // The name is taken again, so neither rename can finish.
-                try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: false)
-                let blocker = dest.appendingPathComponent("blocker")
-                FileManager.default.createFile(atPath: blocker.path, contents: Data("x".utf8))
-            }
-            do {
-                try renameItem(partial, to: dest, name: name)
-            } catch {
-                // Put the original folder back. If that rename cannot, the folder is
-                // still at `aside`. Removing it would delete the only remaining copy.
-                _ = aside.path.withCString { source in
-                    dest.path.withCString { target in
-                        rename(source, target)
-                    }
-                }
-                throw error
-            }
-            try? FileManager.default.removeItem(at: aside)
-            return
-        }
+        try refuseFolder(at: dest)
         try renameItem(partial, to: dest, name: name)
     }
 

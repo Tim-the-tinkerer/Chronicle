@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.50
+
+- A network share can hold snapshots when you choose it. An external drive stays the default.
+
+## 1.0.49
+
+- The command line will not replace a folder with a restored file. `restore-file` refuses a destination that is already a folder.
+
 ## 1.0.48
 
 - Snapshots are kept on an external drive. A folder on this Mac is no longer a place for them.

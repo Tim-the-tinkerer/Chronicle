@@ -490,8 +490,32 @@ enum SnapshotPlace {
         internalVolume == false && localVolume == true
     }
 
+    /// A network volume, such as a NAS share. A missing answer is not one.
+    /// This is optional. An external drive stays the default.
+    static func acceptsNetwork(internalVolume: Bool?, localVolume: Bool?) -> Bool {
+        internalVolume == false && localVolume == false
+    }
+
     /// The volume that holds `url`, once that volume is plugged in.
     static func isExternalDrive(_ url: URL) -> Bool {
+        let values = volumeValues(url)
+        return acceptsVolume(internalVolume: values.internal, localVolume: values.local)
+    }
+
+    /// A mounted network share. An unplugged share is not one.
+    static func isNetworkShare(_ url: URL) -> Bool {
+        let values = volumeValues(url)
+        return acceptsNetwork(internalVolume: values.internal, localVolume: values.local)
+    }
+
+    /// An external drive, or a network share that was chosen.
+    static func holdsSnapshots(_ url: URL) -> Bool {
+        let values = volumeValues(url)
+        return acceptsVolume(internalVolume: values.internal, localVolume: values.local)
+            || acceptsNetwork(internalVolume: values.internal, localVolume: values.local)
+    }
+
+    private static func volumeValues(_ url: URL) -> (internal: Bool?, local: Bool?) {
         var current = url.standardizedFileURL
         while current.path != "/", !FileManager.default.fileExists(atPath: current.path) {
             let parent = current.deletingLastPathComponent()
@@ -499,7 +523,7 @@ enum SnapshotPlace {
             current = parent
         }
         let values = try? current.resourceValues(forKeys: [.volumeIsInternalKey, .volumeIsLocalKey])
-        return acceptsVolume(internalVolume: values?.volumeIsInternal, localVolume: values?.volumeIsLocal)
+        return (values?.volumeIsInternal, values?.volumeIsLocal)
     }
 
     /// A missing folder on this Mac can still be created. An unplugged drive cannot,

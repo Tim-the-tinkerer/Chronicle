@@ -522,9 +522,20 @@ enum Vault {
         } catch {
             // The body is the version. listHeads rebuilds a missing head.
         }
+        // Record the resolved source. Skip list, chunk size, name, and created are read again
+        // so this write cannot put back a list the user changed while the folder was being read.
         var updated = config
         updated.source = sourceURL.path
-        try? JSONFile.write(updated, to: vault.appendingPathComponent("vault.json"), pretty: true)
+        let configURL = vault.appendingPathComponent("vault.json")
+        if let fresh = try? JSONFile.read(VaultConfig.self, from: configURL),
+           fresh.id == config.id,
+           fresh.format == config.format {
+            updated.skipNames = fresh.skipNames
+            updated.chunk = fresh.chunk
+            updated.name = fresh.name
+            updated.created = fresh.created
+        }
+        try? JSONFile.write(updated, to: configURL, pretty: true)
         let thinned = (try? pruneUnlocked(vault, now: Date())) ?? .none
         snap.pruned = thinned.count
         snap.pruneDetail = thinned
@@ -868,6 +879,52 @@ enum Vault {
 
     static func config(_ vault: URL) throws -> VaultConfig {
         try JSONFile.read(VaultConfig.self, from: vault.appendingPathComponent("vault.json"))
+    }
+
+    /// A history that is already on disk. Nothing is created or rewritten.
+    static func existingHistory(_ vault: URL) throws -> VaultConfig {
+        if !SnapshotPlace.isReachable(vault.path) {
+            throw ChronicleError.fail("Snapshots are unavailable. Plug the drive back in.")
+        }
+        let root = vault.standardizedFileURL
+        let configURL = root.appendingPathComponent("vault.json")
+        guard FileManager.default.fileExists(atPath: configURL.path),
+              FileManager.default.fileExists(atPath: root.appendingPathComponent("FORMAT").path) else {
+            throw ChronicleError.fail("That folder is not a Chronicle history.")
+        }
+        let config = try JSONFile.read(VaultConfig.self, from: configURL)
+        guard config.format == AppInfo.format else {
+            throw ChronicleError.fail("This history is \(config.format). Chronicle reads \(AppInfo.format).")
+        }
+        return config
+    }
+
+    /// Rewrites only `skipNames` on a history that is already on disk.
+    /// Chunk size, source, id, name, and created stay as they are. Nothing is snapshotted.
+    @discardableResult
+    static func setSkipNames(vault: URL, skipNames: [String]) throws -> VaultConfig {
+        if !SnapshotPlace.isReachable(vault.path) {
+            throw ChronicleError.fail("Snapshots are unavailable. Plug the drive back in.")
+        }
+        let root = vault.standardizedFileURL
+        let configURL = root.appendingPathComponent("vault.json")
+        guard FileManager.default.fileExists(atPath: configURL.path),
+              FileManager.default.fileExists(atPath: root.appendingPathComponent("FORMAT").path) else {
+            throw ChronicleError.fail("That folder is not a Chronicle history.")
+        }
+        let names = FolderSetup.sanitize(skipNames)
+        // The same lock a snapshot holds. Another process is refused while that lock is held.
+        // The snapshot reads this file again before it records the source, so a list written
+        // here is the one that stays.
+        let lock = try VaultLock(url: root.appendingPathComponent("lock"))
+        defer { lock.release() }
+        var config = try JSONFile.read(VaultConfig.self, from: configURL)
+        guard config.format == AppInfo.format else {
+            throw ChronicleError.fail("This history is \(config.format). Chronicle reads \(AppInfo.format).")
+        }
+        config.skipNames = names
+        try JSONFile.write(config, to: configURL, pretty: true)
+        return config
     }
 
     static func restore(vault: URL, snapshot id: String, dest: URL, allowInsideSource: Bool) throws {

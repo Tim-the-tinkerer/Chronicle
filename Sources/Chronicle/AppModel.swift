@@ -103,6 +103,14 @@ final class AppModel: ObservableObject {
     @Published var totals: VaultTotals?
     @Published var latestDate: Date?
     @Published var skipLine = ""
+    /// Bumped when the skip line is published. A version-list read that started earlier does not put the old line back.
+    private var skipGeneration = 0
+
+    /// Shows the skip list and retires any version-list read that already copied an older one.
+    private func publishSkip(_ line: String) {
+        skipGeneration += 1
+        skipLine = line
+    }
     @Published var selectedIsDirty = false
     @Published var thinningLog = ThinningLog.empty
     @Published var thinningReadable = true
@@ -428,34 +436,10 @@ final class AppModel: ObservableObject {
     }
 
     func addFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.prompt = "Watch"
-        panel.message = "Select one folder, or several. Chronicle keeps every version of each one, and stores only what changes."
-        guard panel.runModal() == .OK else { return }
-        var picked: [(path: String, diskName: String)] = []
-        var seen = Set<String>()
-        var alreadyWatched = false
-        for url in panel.urls {
-            let path = url.resolvingSymlinksInPath().path
-            let key = PathGuard.standardized(path)
-            if !seen.insert(key).inserted { continue }
-            if libraries.contains(where: { PathGuard.standardized($0.source) == key }) {
-                alreadyWatched = true
-                continue
-            }
-            let disk = url.lastPathComponent
-            picked.append((path, disk.isEmpty ? "Folder" : disk))
-        }
-        if picked.isEmpty {
-            if alreadyWatched {
-                banner = "That folder already has a history."
-            }
-            return
-        }
+        let picked = pickWatchedFolders(
+            "Select one folder, or several. Chronicle keeps every version of each one, and stores only what changes."
+        )
+        guard !picked.isEmpty else { return }
         guard let answer = askWhere(moving: false, several: picked.count > 1) else { return }
         let chosen: URL?
         let flags: (isVolume: Bool, isEmpty: Bool, isVault: Bool)?
@@ -496,6 +480,216 @@ final class AppModel: ObservableObject {
             flags = folderFlags(place)
             networkChoice = true
         }
+        installWatched(
+            picked,
+            answer: answer,
+            chosen: chosen,
+            flags: flags,
+            networkChoice: networkChoice,
+            policy: "quarter"
+        )
+    }
+
+    /// Puts a history that is already on disk back on the list. The history is not rewritten.
+    func addExistingHistory() {
+        guard !working else {
+            banner = "Chronicle is still finishing the last job."
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Add"
+        panel.message = "Choose a Chronicle history that is already on disk. It goes back on the list."
+        if let library = selectedLibrary {
+            panel.directoryURL = SnapshotPlace.beside(URL(fileURLWithPath: library.vault, isDirectory: true))
+        } else if let drive = rememberedRootURL() {
+            panel.directoryURL = drive
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard !working else {
+            banner = "Chronicle is still finishing the last job."
+            return
+        }
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        let vaultKey = PathGuard.standardized(resolved.path)
+        if libraries.contains(where: { PathGuard.standardized($0.vault) == vaultKey }) {
+            banner = "That history is already on the list."
+            return
+        }
+        let config: VaultConfig
+        do {
+            config = try Vault.existingHistory(resolved)
+        } catch {
+            banner = error.localizedDescription
+            return
+        }
+        let sourceKey = PathGuard.standardized(config.source)
+        if libraries.contains(where: { PathGuard.standardized($0.source) == sourceKey }) {
+            banner = "That folder already has a history."
+            return
+        }
+        let id = libraries.contains(where: { $0.id == config.id }) ? UUID().uuidString : config.id
+        let name = config.name.isEmpty ? resolved.lastPathComponent : config.name
+        libraries.append(Library(
+            id: id,
+            name: name,
+            source: config.source,
+            vault: resolved.path,
+            policy: "quarter",
+            added: config.created.isEmpty ? TimeText.nowISO() : config.created
+        ))
+        selection = id
+        saveLibraries()
+        UserDefaults.standard.set(id, forKey: defaultsKey)
+        publishSkip(config.skipNames.joined(separator: ", "))
+        rewatch()
+        refresh()
+        banner = "\(name) is back on the list."
+    }
+
+    /// Adds or leaves out top-level directories in the selected history. The history stays on the list.
+    /// A cleared directory is left out of the next snapshot. Older versions still have it.
+    func editWatchedFolders() {
+        guard !working else {
+            banner = "Chronicle is still finishing the last job."
+            return
+        }
+        guard let library = selectedLibrary else {
+            banner = "Choose a backup first."
+            return
+        }
+        if !SnapshotPlace.isReachable(library.vault) {
+            banner = "Snapshots are unavailable. Plug the drive back in."
+            return
+        }
+        if !FileManager.default.fileExists(atPath: library.source) {
+            banner = "The folder is missing."
+            return
+        }
+        let vault = URL(fileURLWithPath: library.vault, isDirectory: true)
+        let source = URL(fileURLWithPath: library.source, isDirectory: true)
+        let config: VaultConfig
+        do {
+            config = try Vault.config(vault)
+        } catch {
+            banner = error.localizedDescription
+            return
+        }
+        if config.format != AppInfo.format {
+            banner = "This history is \(config.format). Chronicle reads \(AppInfo.format)."
+            return
+        }
+        let listing = FolderSetup.folders(in: source)
+        if listing.unreadable {
+            banner = "Chronicle could not list the folders here. The history was not changed."
+            return
+        }
+        let directories = listing.names.filter { !VaultConfig.defaultSkip.contains($0) }
+        let skipped = Set(config.skipNames)
+        let included = Set(directories.filter { !skipped.contains($0) })
+        guard let next = WatchedFoldersPanel(
+            historyName: library.name,
+            directories: directories,
+            included: included,
+            previous: config.skipNames
+        ).run() else { return }
+        guard !working else {
+            banner = "Chronicle is still finishing the last job."
+            return
+        }
+        guard libraries.contains(where: { $0.id == library.id && $0.vault == library.vault }) else {
+            banner = "Choose a backup first."
+            return
+        }
+        if next == config.skipNames {
+            publishSkip(next.joined(separator: ", "))
+            banner = "The next snapshot of \(library.name) uses this list."
+            return
+        }
+        do {
+            let stored = try Vault.setSkipNames(vault: vault, skipNames: next)
+            publishSkip(stored.skipNames.joined(separator: ", "))
+        } catch {
+            banner = error.localizedDescription
+            return
+        }
+        banner = "The next snapshot of \(library.name) uses this list."
+    }
+
+    /// Adds folders beside the selected backup. Each keeps its own history there.
+    func addToSelectedBackup() {
+        guard !working else {
+            banner = "Chronicle is still finishing the last job."
+            return
+        }
+        guard let library = selectedLibrary else {
+            banner = "Choose a backup first."
+            return
+        }
+        if !SnapshotPlace.isReachable(library.vault) {
+            banner = "Snapshots are unavailable. Plug the drive back in."
+            return
+        }
+        let place = SnapshotPlace.beside(URL(fileURLWithPath: library.vault, isDirectory: true))
+        let network = SnapshotPlace.isNetworkShare(place)
+        if let reason = rejectedPlace(place, network: network) {
+            banner = reason
+            return
+        }
+        let picked = pickWatchedFolders(
+            "These folders keep a history with \(library.name). Each one is its own history there."
+        )
+        guard !picked.isEmpty else { return }
+        installWatched(
+            picked,
+            answer: network ? .chooseNetwork : .choose,
+            chosen: place,
+            flags: (isVolume: false, isEmpty: false, isVault: false),
+            networkChoice: network,
+            policy: library.policy
+        )
+    }
+
+    private func pickWatchedFolders(_ message: String) -> [(path: String, diskName: String)] {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Watch"
+        panel.message = message
+        guard panel.runModal() == .OK else { return [] }
+        var picked: [(path: String, diskName: String)] = []
+        var seen = Set<String>()
+        var alreadyWatched = false
+        for url in panel.urls {
+            let path = url.resolvingSymlinksInPath().path
+            let key = PathGuard.standardized(path)
+            if !seen.insert(key).inserted { continue }
+            if libraries.contains(where: { PathGuard.standardized($0.source) == key }) {
+                alreadyWatched = true
+                continue
+            }
+            let disk = url.lastPathComponent
+            picked.append((path, disk.isEmpty ? "Folder" : disk))
+        }
+        if picked.isEmpty, alreadyWatched {
+            banner = "That folder already has a history."
+        }
+        return picked
+    }
+
+    private func installWatched(
+        _ picked: [(path: String, diskName: String)],
+        answer: PlaceAnswer,
+        chosen: URL?,
+        flags: (isVolume: Bool, isEmpty: Bool, isVault: Bool)?,
+        networkChoice: Bool,
+        policy: String
+    ) {
         // An empty folder is the vault when one library is added. Several libraries each get a folder inside it.
         let nestInEmptyFolder = picked.count > 1 && flags?.isEmpty == true && flags?.isVolume != true
         var added: [(id: String, skip: [String])] = []
@@ -575,7 +769,7 @@ final class AppModel: ObservableObject {
                 name: name,
                 source: source.path,
                 vault: vault.path,
-                policy: "quarter",
+                policy: policy,
                 added: TimeText.nowISO()
             ))
             added.append((id, setup.skipNames))
@@ -593,7 +787,7 @@ final class AppModel: ObservableObject {
         }
         saveLibraries()
         UserDefaults.standard.set(last.id, forKey: defaultsKey)
-        skipLine = last.skip.joined(separator: ", ")
+        publishSkip(last.skip.joined(separator: ", "))
         rewatch()
         for item in added {
             takeSnapshot(libraryID: item.id, reason: "first", verify: false)
@@ -771,7 +965,7 @@ final class AppModel: ObservableObject {
                         self.summaries = heads
                         self.glances = shown
                         self.latestDate = heads.first.flatMap { TimeText.parse($0.created) }
-                        self.skipLine = skip
+                        self.publishSkip(skip)
                         self.loadTotals(vault: vault, libraryID: id)
                         if stampLabel { self.labelText = "" }
                         if let snap {
@@ -877,7 +1071,7 @@ final class AppModel: ObservableObject {
             selectedSnapshotID = nil
             totals = nil
             latestDate = nil
-            skipLine = ""
+            publishSkip("")
             thinningLog = .empty
             thinningReadable = true
             noteBrowserReady()
@@ -911,7 +1105,7 @@ final class AppModel: ObservableObject {
             selectedSnapshotID = nil
             totals = nil
             latestDate = nil
-            skipLine = VaultConfig.defaultSkip.joined(separator: ", ")
+            publishSkip(VaultConfig.defaultSkip.joined(separator: ", "))
             thinningLog = .empty
             thinningReadable = true
             noteBrowserReady()
@@ -923,6 +1117,7 @@ final class AppModel: ObservableObject {
         listEpoch += 1
         let epoch = listEpoch
         let libraryID = library.id
+        let seenSkip = skipGeneration
         // Launch thinning and a snapshot share `work`. The version list must not wait on that walk.
         versionsQueue.async {
             let heads = (try? Vault.listHeads(vault)) ?? []
@@ -939,7 +1134,9 @@ final class AppModel: ObservableObject {
                 if let created = heads.first?.created {
                     self.rememberListed(libraryID, created: created)
                 }
-                self.skipLine = skip
+                if seenSkip == self.skipGeneration {
+                    self.skipLine = skip
+                }
                 self.thinningLog = history.log
                 self.thinningReadable = history.readable
                 if let current = self.selectedSnapshotID, heads.contains(where: { $0.id == current }) {

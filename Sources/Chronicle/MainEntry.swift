@@ -201,6 +201,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func addFolder(_ sender: Any?) { model.addFolder() }
+    @objc private func addToBackup(_ sender: Any?) { model.addToSelectedBackup() }
+    @objc private func removeFolder(_ sender: Any?) { model.removeSelectedLibrary() }
+    @objc private func addExistingHistory(_ sender: Any?) { model.addExistingHistory() }
+    @objc private func editWatchedFolders(_ sender: Any?) { model.editWatchedFolders() }
     @objc private func snapshot(_ sender: Any?) { model.takeSnapshot() }
     @objc private func stopSnapshot(_ sender: Any?) { model.stopSnapshot() }
     @objc private func reread(_ sender: Any?) { model.takeSnapshot(reason: "manual", verify: true) }
@@ -272,6 +276,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         fileItem.submenu = fileMenu
         let add = fileMenu.addItem(withTitle: "Add Folder…", action: #selector(addFolder(_:)), keyEquivalent: "o")
         add.target = self
+        let addToBackup = fileMenu.addItem(withTitle: "Add to Backup…", action: #selector(addToBackup(_:)), keyEquivalent: "")
+        addToBackup.target = self
+        let removeFolder = fileMenu.addItem(withTitle: "Remove Folder…", action: #selector(removeFolder(_:)), keyEquivalent: "")
+        removeFolder.target = self
+        let addHistory = fileMenu.addItem(withTitle: "Add Existing History…", action: #selector(addExistingHistory(_:)), keyEquivalent: "")
+        addHistory.target = self
+        let watchedFolders = fileMenu.addItem(withTitle: "Watched Folders…", action: #selector(editWatchedFolders(_:)), keyEquivalent: "")
+        watchedFolders.target = self
         let snap = fileMenu.addItem(withTitle: "Take Snapshot", action: #selector(snapshot(_:)), keyEquivalent: "s")
         snap.target = self
         let rereadItem = fileMenu.addItem(withTitle: "Re-read Every File", action: #selector(reread(_:)), keyEquivalent: "s")
@@ -333,6 +345,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     /// AppKit asks this for every item whose target is the delegate. Other actions stay enabled.
     @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(addExistingHistory(_:)) {
+            return !model.busy
+        }
+        if menuItem.action == #selector(addToBackup(_:))
+            || menuItem.action == #selector(removeFolder(_:))
+            || menuItem.action == #selector(editWatchedFolders(_:)) {
+            return model.selectedLibrary != nil && !model.busy
+        }
         if menuItem.action == #selector(stopSnapshot(_:)) {
             return model.snapshotActive && !model.snapshotStopping
         }

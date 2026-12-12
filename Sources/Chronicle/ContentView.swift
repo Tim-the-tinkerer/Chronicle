@@ -91,6 +91,9 @@ struct ContentView: View {
             Button("Add Folder…") { model.addFolder() }
                 .buttonStyle(ChronicleButtonStyle(kind: .primary))
                 .padding(.top, 6)
+            Button("Add Existing History…") { model.addExistingHistory() }
+                .buttonStyle(ChronicleButtonStyle())
+                .disabled(model.busy)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -147,6 +150,9 @@ struct ContentView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(Theme.muted)
                     .lineLimit(2)
+                Button("Folders…") { model.editWatchedFolders() }
+                    .buttonStyle(ChronicleButtonStyle())
+                    .disabled(model.busy || model.selectedLibrary == nil)
                 Text("Snapshots")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(Theme.muted)
@@ -156,6 +162,12 @@ struct ContentView: View {
                     .lineLimit(2)
                     .truncationMode(.middle)
                 Button("Store…") { model.chooseSnapshotPlace() }
+                    .buttonStyle(ChronicleButtonStyle())
+                    .disabled(model.busy)
+                Button("Add to This…") { model.addToSelectedBackup() }
+                    .buttonStyle(ChronicleButtonStyle())
+                    .disabled(model.busy || model.selectedLibrary == nil)
+                Button("Add History…") { model.addExistingHistory() }
                     .buttonStyle(ChronicleButtonStyle())
                     .disabled(model.busy)
                 HStack {

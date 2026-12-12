@@ -35,6 +35,8 @@ enum SelfTest {
             testRepeatedUnreadableFolderDoesNotSave,
             testVerifyHistoryNamesVersions,
             testSnapshotPlace,
+            testExistingHistoryCanBeRead,
+            testWatchedFoldersStayInTheHistory,
             testRelocateKeepsHistory,
             testInterruptedRelocateKeepsOriginal,
             testDamagedManifestIsVerified,
@@ -1679,6 +1681,190 @@ enum SelfTest {
         }
     }
 
+    /// A history already on disk can be recognized without rewriting it.
+    private static func testExistingHistoryCanBeRead() -> String? {
+        let root = temp("adopt")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("History.chronicle")
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("note".utf8).write(to: source.appendingPathComponent("note.txt"))
+            try Vault.prepare(vault: vault, source: source, name: "Notes", skipNames: [".git"], chunk: .larger)
+            let config = try Vault.existingHistory(vault)
+            let sourcePath = source.resolvingSymlinksInPath().path
+            if config.name != "Notes" || config.source != sourcePath {
+                return "adopt: read \(config.name) from \(config.source)"
+            }
+            if config.chunk != .larger {
+                return "adopt: the chunk size was changed"
+            }
+            if config.skipNames != [".git"] {
+                return "adopt: skip list was \(config.skipNames)"
+            }
+            do {
+                _ = try Vault.existingHistory(source)
+                return "adopt: a plain folder was accepted"
+            } catch {
+                if error.localizedDescription != "That folder is not a Chronicle history." {
+                    return "adopt: plain \(error.localizedDescription)"
+                }
+            }
+            let configURL = vault.appendingPathComponent("vault.json")
+            let text = try String(contentsOf: configURL, encoding: .utf8)
+            try text.replacingOccurrences(of: "CHRONICLE/1", with: "CHRONICLE/9").write(
+                to: configURL, atomically: true, encoding: .utf8
+            )
+            do {
+                _ = try Vault.existingHistory(vault)
+                return "adopt: another format was accepted"
+            } catch {
+                if error.localizedDescription != "This history is CHRONICLE/9. Chronicle reads CHRONICLE/1." {
+                    return "adopt: format \(error.localizedDescription)"
+                }
+            }
+            return nil
+        } catch {
+            return "adopt: \(error.localizedDescription)"
+        }
+    }
+
+    /// Directories in one history can be added or left out. The history stays, and an older version keeps its folders.
+    private static func testWatchedFoldersStayInTheHistory() -> String? {
+        let next = FolderSetup.membershipSkip(
+            included: ["Apps", "Desktop"],
+            directories: ["Apps", "Desktop", "Old", ".git"],
+            previous: [".git", ".zshrc", "Desktop"]
+        )
+        if next != [".git", ".zshrc", "Old"] {
+            return "folders: skip list was \(next)"
+        }
+        let forced = FolderSetup.membershipSkip(
+            included: [".git", "Apps"],
+            directories: [".git", "Apps"],
+            previous: [".git", ".zshrc"]
+        )
+        if forced != [".git", ".zshrc"] {
+            return "folders: a usual name or a hidden file changed \(forced)"
+        }
+        let cleared = FolderSetup.membershipSkip(
+            included: ["node_modules", "Apps"],
+            directories: ["node_modules", "Apps"],
+            previous: VaultConfig.defaultSkip.filter { $0 != "node_modules" }
+        )
+        if cleared.contains("node_modules") || cleared.contains("Apps") || !cleared.contains(".git") {
+            return "folders: a cleared usual name was put back \(cleared)"
+        }
+
+        let root = temp("folders")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("History.chronicle")
+        do {
+            try FileManager.default.createDirectory(at: source.appendingPathComponent("Apps"), withIntermediateDirectories: true)
+            try Data("app".utf8).write(to: source.appendingPathComponent("Apps/note.txt"))
+            try FileManager.default.createDirectory(at: source.appendingPathComponent("Apps/.git"), withIntermediateDirectories: true)
+            try Data("git".utf8).write(to: source.appendingPathComponent("Apps/.git/config"))
+            try FileManager.default.createDirectory(at: source.appendingPathComponent("Desktop"), withIntermediateDirectories: true)
+            try Data("desk".utf8).write(to: source.appendingPathComponent("Desktop/note.txt"))
+            try FileManager.default.createDirectory(at: source.appendingPathComponent("Old"), withIntermediateDirectories: true)
+            try Data("old".utf8).write(to: source.appendingPathComponent("Old/note.txt"))
+            try FileManager.default.createDirectory(at: source.appendingPathComponent("Projects/Desktop"), withIntermediateDirectories: true)
+            try Data("deep".utf8).write(to: source.appendingPathComponent("Projects/Desktop/deep.txt"))
+            try FileManager.default.createDirectory(at: source.appendingPathComponent(".git"), withIntermediateDirectories: true)
+            try Data("git".utf8).write(to: source.appendingPathComponent(".git/config"))
+            try Data("shell".utf8).write(to: source.appendingPathComponent(".zshrc"))
+            try Data("keep".utf8).write(to: source.appendingPathComponent("keep.txt"))
+
+            var initial = VaultConfig.defaultSkip
+            initial.append(contentsOf: [".zshrc", "Old"])
+            try Vault.prepare(vault: vault, source: source, name: "Projects", skipNames: initial, chunk: .larger)
+            let before = try Vault.config(vault)
+            guard let first = try Vault.snapshot(source: source, vault: vault, label: "", reason: "first", verify: false) else {
+                return "folders: the first snapshot was empty"
+            }
+            let firstPaths = Set(first.files.map(\.path))
+            for path in ["Apps/note.txt", "Desktop/note.txt", "Projects/Desktop/deep.txt", "keep.txt"] where !firstPaths.contains(path) {
+                return "folders: \(path) was missing from the first version"
+            }
+            for path in ["Old", "Old/note.txt", ".zshrc", ".git", ".git/config", "Apps/.git", "Apps/.git/config"] where firstPaths.contains(path) {
+                return "folders: \(path) was stored in the first version"
+            }
+
+            let revised = FolderSetup.membershipSkip(
+                included: ["Apps", "Old", "Projects"],
+                directories: ["Apps", "Desktop", "Old", "Projects", ".git"],
+                previous: before.skipNames
+            )
+            if revised.contains("Old") || revised.contains("Apps") || revised.contains("Projects") {
+                return "folders: a watched directory was left out \(revised)"
+            }
+            if !revised.contains("Desktop") || !revised.contains(".zshrc") || !revised.contains(".git") {
+                return "folders: a left-out name was dropped \(revised)"
+            }
+            let stored = try Vault.setSkipNames(vault: vault, skipNames: revised)
+            let sourcePath = source.resolvingSymlinksInPath().path
+            if stored.chunk != .larger || stored.source != sourcePath || stored.id != before.id
+                || stored.name != before.name || stored.created != before.created {
+                return "folders: the history was rewritten"
+            }
+            if stored.skipNames != revised {
+                return "folders: stored skip was \(stored.skipNames)"
+            }
+            try Vault.prepare(vault: vault, source: source, name: "Other", skipNames: ["Desktop"], chunk: .standard)
+            let kept = try Vault.config(vault)
+            if kept.skipNames != revised || kept.chunk != .larger || kept.name != before.name {
+                return "folders: a second prepare replaced the list"
+            }
+            guard let second = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "folders: the next snapshot was empty"
+            }
+            let secondPaths = Set(second.files.map(\.path))
+            for path in ["Apps/note.txt", "Old/note.txt", "Projects/Desktop/deep.txt", "keep.txt"] where !secondPaths.contains(path) {
+                return "folders: \(path) was missing from the next version"
+            }
+            for path in ["Desktop", "Desktop/note.txt", ".zshrc", ".git", "Apps/.git", "Apps/.git/config"] where secondPaths.contains(path) {
+                return "folders: \(path) was stored after the list changed"
+            }
+            let older = try Vault.load(vault, first.id)
+            let olderPaths = Set(older.files.map(\.path))
+            if !olderPaths.contains("Desktop/note.txt") || olderPaths.contains("Old/note.txt") {
+                return "folders: the older version changed"
+            }
+            let after = try Vault.config(vault)
+            if after.skipNames != revised || after.chunk != .larger || after.source != sourcePath {
+                return "folders: the snapshot put the old list back"
+            }
+
+            let plain = root.appendingPathComponent("plain")
+            try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+            do {
+                try Vault.setSkipNames(vault: plain, skipNames: [".git"])
+                return "folders: a plain folder was accepted"
+            } catch {
+                if error.localizedDescription != "That folder is not a Chronicle history." {
+                    return "folders: plain \(error.localizedDescription)"
+                }
+            }
+            let configURL = vault.appendingPathComponent("vault.json")
+            let text = try String(contentsOf: configURL, encoding: .utf8)
+            try text.replacingOccurrences(of: "CHRONICLE/1", with: "CHRONICLE/9").write(
+                to: configURL, atomically: true, encoding: .utf8
+            )
+            do {
+                try Vault.setSkipNames(vault: vault, skipNames: [".git"])
+                return "folders: another format was accepted"
+            } catch {
+                if error.localizedDescription != "This history is CHRONICLE/9. Chronicle reads CHRONICLE/1." {
+                    return "folders: format \(error.localizedDescription)"
+                }
+            }
+            return nil
+        } catch {
+            return "folders: \(error.localizedDescription)"
+        }
+    }
+
     private static func testSnapshotPlace() -> String? {
         let root = temp("place")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1730,6 +1916,18 @@ enum SelfTest {
             )
             if collision.lastPathComponent != "Writing 2.chronicle" {
                 return "place: a name collision landed at \(collision.lastPathComponent)"
+            }
+            let backup = folder.appendingPathComponent("Writing.chronicle")
+            let beside = SnapshotPlace.beside(backup)
+            if beside.standardizedFileURL.path != folder.standardizedFileURL.path {
+                return "place: beside an existing backup was \(beside.path)"
+            }
+            let joined = try SnapshotPlace.locate(
+                name: "Notes", id: "DEF", onThisMacRoot: mac, chosen: beside,
+                isVolume: false, isEmpty: false, isVault: false, source: source, current: nil
+            )
+            if joined.lastPathComponent != "Notes.chronicle" || PathGuard.isInside(joined.path, of: backup.path) {
+                return "place: a folder added to a backup landed at \(joined.path)"
             }
             do {
                 _ = try SnapshotPlace.locate(

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.54
+
+- Changing the folders in a history keeps a usual name you already chose to include. A snapshot does not put the old list back.
+
+## 1.0.53
+
+- The directories in a history can be added or left out. The history stays on the list.
+
+## 1.0.52
+
+- A history left on disk can be put back on the list.
+
+## 1.0.51
+
+- A watched folder can be added to an existing backup, or removed. Removing can leave the history on disk.
+
 ## 1.0.50
 
 - A network share can hold snapshots when you choose it. An external drive stays the default.

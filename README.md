@@ -4,13 +4,13 @@ A personal time machine for one folder at a time. Chronicle watches the folder a
 
 The cost of a full copy, times the number of versions, is what history usually costs. Chronicle keeps the new bytes.
 
-**Version:** 1.0.50 — see [CHANGELOG.md](CHANGELOG.md). The vault format is [FORMAT.md](FORMAT.md), `CHRONICLE/1`.
+**Version:** 1.0.54 — see [CHANGELOG.md](CHANGELOG.md). The vault format is [FORMAT.md](FORMAT.md), `CHRONICLE/1`.
 
 **GitHub:** [Tim-the-tinkerer](https://github.com/Tim-the-tinkerer)
 
 ## What you see
 
-Add a folder. You can give it a name, and you can add several folders at once and name each one. You can keep chunks at 8 / 32 / 128 KB, or use 16 / 64 / 256 KB, and that choice stays with the folder. Chronicle lists the folders directly inside it, including names that start with a dot, and the hidden files beside them. In your home folder, hidden folders and hidden files start left out. That default is only for the home folder itself. You leave out the ones you check before the first snapshot. A checked folder is only that folder, and a checked file is only that top-level file. The same name deeper inside is kept. After that, the header is the product:
+Add a folder. You can give it a name, and you can add several folders at once and name each one. You can add another watched folder to an existing backup, or remove one and leave its history on disk. A history left on disk can be put back on the list. The directories in a history can be added or left out, and the history stays on the list. A usual name you already chose to include stays included. You can keep chunks at 8 / 32 / 128 KB, or use 16 / 64 / 256 KB, and that choice stays with the folder. Chronicle lists the folders directly inside it, including names that start with a dot, and the hidden files beside them. In your home folder, hidden folders and hidden files start left out. That default is only for the home folder itself. You leave out the ones you check before the first snapshot. A checked folder is only that folder, and a checked file is only that top-level file. The same name deeper inside is kept. After that, the header is the product:
 
 - **Stored** is the history on disk.
 - **Full copies** is what the same versions would weigh if each one were a complete copy.

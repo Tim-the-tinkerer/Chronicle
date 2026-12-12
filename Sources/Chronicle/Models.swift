@@ -472,6 +472,11 @@ enum SnapshotPlace {
         return vault
     }
 
+    /// Another watched folder is stored beside an existing history, not inside it.
+    static func beside(_ vault: URL) -> URL {
+        vault.standardizedFileURL.deletingLastPathComponent()
+    }
+
     /// The folder new libraries should use after the user picks `chosen`.
     static func rememberedRoot(chosen: URL, isVolume: Bool, isEmpty: Bool) -> URL {
         let picked = chosen.resolvingSymlinksInPath().standardizedFileURL

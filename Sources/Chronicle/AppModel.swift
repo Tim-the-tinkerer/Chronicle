@@ -147,7 +147,8 @@ final class AppModel: ObservableObject {
     /// Keeps the schedule out of App Nap while the window is hidden. The Mac can still sleep.
     private var scheduleActivity: NSObjectProtocol?
     /// Snapshot requests made while one is already running, in the order they were made.
-    private var pendingUser: [(id: String, reason: String, verify: Bool)] = []
+    /// The label is the field at the moment of the request. A later edit belongs to a later request.
+    private var pendingUser: [PendingSnapshot] = []
     /// A schedule check is reading the vault off the main thread.
     private var scheduling = false
     private let snapshotCancel = SnapshotCancel()
@@ -174,6 +175,8 @@ final class AppModel: ObservableObject {
     private var listingRoot = false
     /// Set when a version's top directory was read, including when that directory is empty.
     private var rootReadyID: String?
+    /// The selected version's top folder could not be read. An empty list is not that failure.
+    @Published var rootFailed = false
     private var rootTicket = 0
     private var searchTicket = 0
     private var searchTimer: Timer?
@@ -856,6 +859,7 @@ final class AppModel: ObservableObject {
         libraryID: String? = nil,
         reason: String = "manual",
         verify: Bool = false,
+        label prepared: SnapshotLabel? = nil,
         completion: (() -> Void)? = nil
     ) {
         let id = libraryID ?? selection
@@ -863,6 +867,12 @@ final class AppModel: ObservableObject {
             completion?()
             return
         }
+        let resolved = prepared ?? SnapshotLabel.resolve(
+            libraryID: libraryID,
+            selection: selection,
+            reason: reason,
+            field: labelText
+        )
         if working {
             // Stop is already winding this snapshot down. Queuing would start the next
             // folder the moment it ends.
@@ -870,7 +880,7 @@ final class AppModel: ObservableObject {
                 return
             }
             if reason != "catchup" {
-                pendingUser.append((id, reason, verify))
+                pendingUser.append(PendingSnapshot(id: id, reason: reason, verify: verify, label: resolved))
             }
             return
         }
@@ -897,7 +907,7 @@ final class AppModel: ObservableObject {
         progressPath = ""
         listEpoch += 1
         refreshPending = true
-        let stampLabel = (libraryID == nil || libraryID == selection) && (reason == "manual" || reason == "first")
+        let stampLabel = resolved.stamped
         let name = library.name
         if reason == "catchup" {
             banner = "Checking \(name)…"
@@ -905,7 +915,7 @@ final class AppModel: ObservableObject {
             banner = verify ? "Re-reading every file…" : "Reading the folder…"
         }
         let generation = dirtyGen[id] ?? 0
-        let label = stampLabel ? labelText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let label = resolved.text
         let source = URL(fileURLWithPath: library.source)
         let vault = URL(fileURLWithPath: library.vault)
         let cancelFlag = snapshotCancel
@@ -937,6 +947,7 @@ final class AppModel: ObservableObject {
                 paceBytes = snap?.stats.logicalBytes
                 let heads = try Vault.listHeads(vault)
                 let shown = Vault.rowGlances(vault: vault, heads: heads)
+                let history = Vault.thinningHistory(vault)
                 let skip = (try? Vault.config(vault).skipNames.joined(separator: ", ")) ?? VaultConfig.defaultSkip.joined(separator: ", ")
                 DispatchQueue.main.async {
                     // finishWork clears the flag. Read it first, or a late stop looks like a normal save.
@@ -965,9 +976,13 @@ final class AppModel: ObservableObject {
                         self.summaries = heads
                         self.glances = shown
                         self.latestDate = heads.first.flatMap { TimeText.parse($0.created) }
+                        self.thinningLog = history.log
+                        self.thinningReadable = history.readable
                         self.publishSkip(skip)
                         self.loadTotals(vault: vault, libraryID: id)
-                        if stampLabel { self.labelText = "" }
+                        if SnapshotLabel.shouldClearField(stamped: stampLabel, applied: label, field: self.labelText) {
+                            self.labelText = ""
+                        }
                         if let snap {
                             self.loadRoot(snap.id)
                         } else if let current = self.selectedSnapshotID, heads.contains(where: { $0.id == current }) {
@@ -1019,7 +1034,9 @@ final class AppModel: ObservableObject {
                         self.pendingUser.removeAll()
                         self.endCatchUp()
                     } else {
-                        self.notePace(id, logicalBytes: bytes, seconds: seconds)
+                        if Self.recordsWalkPace(snapshotReturned: timed) {
+                            self.notePace(id, logicalBytes: bytes, seconds: seconds)
+                        }
                         if self.isScheduled(reason) {
                             self.lastAutomaticCheck[id] = Date()
                         }
@@ -1050,7 +1067,13 @@ final class AppModel: ObservableObject {
     private func resumeWork(_ completion: (() -> Void)?) {
         if !pendingUser.isEmpty {
             let pending = pendingUser.removeFirst()
-            takeSnapshot(libraryID: pending.id, reason: pending.reason, verify: pending.verify, completion: completion)
+            takeSnapshot(
+                libraryID: pending.id,
+                reason: pending.reason,
+                verify: pending.verify,
+                label: pending.label,
+                completion: completion
+            )
             return
         }
         if let completion {
@@ -1163,6 +1186,7 @@ final class AppModel: ObservableObject {
         selectedSnapshotID = id
         listingRoot = true
         listing = true
+        rootFailed = false
         rootReadyID = nil
         rootTicket += 1
         let ticket = rootTicket
@@ -1182,6 +1206,7 @@ final class AppModel: ObservableObject {
                     guard ticket == self.rootTicket, self.selection == libraryID, self.selectedSnapshotID == id else { return }
                     self.listingRoot = false
                     self.listing = false
+                    self.rootFailed = true
                     self.rootEntries = []
                     if !self.busy { self.banner = error.localizedDescription }
                     self.noteBrowserReady()
@@ -1214,9 +1239,6 @@ final class AppModel: ObservableObject {
                 DispatchQueue.main.async {
                     self.loadingDirs.remove(path)
                     guard self.selection == libraryID, self.selectedSnapshotID == id else { return }
-                    var copy = self.childEntries
-                    copy[path] = []
-                    self.childEntries = copy
                     if !self.busy { self.banner = error.localizedDescription }
                 }
                 return
@@ -1500,6 +1522,7 @@ final class AppModel: ObservableObject {
         searchTimer = nil
         listing = false
         listingRoot = false
+        rootFailed = false
         rootReadyID = nil
         rootTicket += 1
         selectedPath = nil
@@ -1646,18 +1669,27 @@ final class AppModel: ObservableObject {
             banner = "Chronicle is still finishing the last job."
             return
         }
+        let libraryID = library.id
         let vault = URL(fileURLWithPath: library.vault)
         begin("Deleting…")
         work.async {
+            let outcome: Result<Int64, Error>
             do {
-                let freed = try Vault.delete(vault: vault, id: id)
-                DispatchQueue.main.async {
-                    self.finishJob()
-                    self.banner = "Deleted the version. Freed \(ByteText.string(freed))."
-                }
+                outcome = .success(try Vault.delete(vault: vault, id: id))
             } catch {
-                DispatchQueue.main.async {
-                    self.finishJob()
+                outcome = .failure(error)
+            }
+            let heads = (try? Vault.listHeads(vault)) ?? []
+            let shown = Vault.storedGlances(heads)
+            let history = Vault.thinningHistory(vault)
+            DispatchQueue.main.async {
+                self.finishJob()
+                self.showHistory(libraryID: libraryID, heads: heads, shown: shown, history: history)
+                guard !self.busy else { return }
+                switch outcome {
+                case .success(let freed):
+                    self.banner = "Deleted the version. Freed \(ByteText.string(freed))."
+                case .failure(let error):
                     self.banner = error.localizedDescription
                 }
             }
@@ -1666,13 +1698,25 @@ final class AppModel: ObservableObject {
 
     func cleanSelected() {
         guard !working, let library = selectedLibrary else { return }
+        let libraryID = library.id
         let vault = URL(fileURLWithPath: library.vault)
         begin("Cleaning unused chunks…")
         work.async {
+            let outcome: Result<CleanResult, Error>
             do {
-                let cleaned = try Vault.clean(vault)
-                DispatchQueue.main.async {
-                    self.finishJob()
+                outcome = .success(try Vault.clean(vault))
+            } catch {
+                outcome = .failure(error)
+            }
+            let heads = (try? Vault.listHeads(vault)) ?? []
+            let shown = Vault.storedGlances(heads)
+            let history = Vault.thinningHistory(vault)
+            DispatchQueue.main.async {
+                self.finishJob()
+                self.showHistory(libraryID: libraryID, heads: heads, shown: shown, history: history)
+                guard !self.busy else { return }
+                switch outcome {
+                case .success(let cleaned):
                     if cleaned.thinning.count > 0 {
                         self.banner = ThinText.sentence(
                             names: ThinText.names(cleaned.thinning),
@@ -1682,10 +1726,7 @@ final class AppModel: ObservableObject {
                     } else {
                         self.banner = "Freed \(ByteText.string(cleaned.freed))."
                     }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.finishJob()
+                case .failure(let error):
                     self.banner = error.localizedDescription
                 }
             }
@@ -1951,6 +1992,40 @@ final class AppModel: ObservableObject {
         ids.filter { !long.contains($0) } + ids.filter { long.contains($0) }
     }
 
+    /// A snapshot that returned finished its walk. A throw did not. Recording the time until a
+    /// throw would replace a long folder's pace with a fraction of a second.
+    static func recordsWalkPace(snapshotReturned: Bool) -> Bool {
+        snapshotReturned
+    }
+
+    /// The label stored on one snapshot. A manual or first snapshot of the selected folder uses the
+    /// field. A waiting request keeps the field from the moment it was asked, so the snapshot that
+    /// finishes first cannot clear a label typed for the next one. Another folder does not take it.
+    struct SnapshotLabel: Equatable {
+        var text: String
+        var stamped: Bool
+
+        static func resolve(libraryID: String?, selection: String?, reason: String, field: String) -> SnapshotLabel {
+            let stamped = (libraryID == nil || libraryID == selection) && (reason == "manual" || reason == "first")
+            return SnapshotLabel(
+                text: stamped ? field.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+                stamped: stamped
+            )
+        }
+
+        /// The field is cleared only when it still shows the label this snapshot stored.
+        static func shouldClearField(stamped: Bool, applied: String, field: String) -> Bool {
+            stamped && field.trimmingCharacters(in: .whitespacesAndNewlines) == applied
+        }
+    }
+
+    private struct PendingSnapshot {
+        var id: String
+        var reason: String
+        var verify: Bool
+        var label: SnapshotLabel
+    }
+
     /// A finished walk of two minutes or more is a long folder.
     /// Until a walk has been timed, 20 GiB of logical size is enough to wait.
     static func isLongFolder(logicalBytes: Int64, walkSeconds: TimeInterval?) -> Bool {
@@ -2014,6 +2089,33 @@ final class AppModel: ObservableObject {
     private func finishJob() {
         finishWork()
         resumeWork(nil)
+    }
+
+    /// The version list and thinning log for one library, after a delete or a cleanup.
+    /// A job that `finishJob` just started does not put the old rows back: this write is later.
+    private func showHistory(
+        libraryID: String,
+        heads: [SnapshotHead],
+        shown: [String: VersionGlance],
+        history: ThinningHistory
+    ) {
+        guard selection == libraryID else { return }
+        listingVersions = false
+        shownLibrary = libraryID
+        summaries = heads
+        glances = shown
+        latestDate = heads.first.flatMap { TimeText.parse($0.created) }
+        thinningLog = history.log
+        thinningReadable = history.readable
+        if let current = selectedSnapshotID, heads.contains(where: { $0.id == current }) {
+            loadRoot(current)
+        } else if let first = heads.first {
+            loadRoot(first.id)
+        } else {
+            clearBrowser()
+            selectedSnapshotID = nil
+            noteBrowserReady()
+        }
     }
 
     private enum PlaceAnswer {

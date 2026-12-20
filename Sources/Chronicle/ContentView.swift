@@ -285,6 +285,10 @@ struct ContentView: View {
                     Text("Reading…")
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.muted)
+                } else if model.rootFailed {
+                    Text("This version could not be read.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.muted)
                 } else {
                     VersionTree(rows: model.rootEntries, model: model, openFolders: $openFolders)
                 }
@@ -456,6 +460,11 @@ struct ContentView: View {
         ForEach(day.heads) { head in
             versionRow(head, timeOnly: day.showsHeader)
                 .tag(head.id)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    model.selectedSnapshotID = head.id
+                    model.loadRoot(head.id)
+                }
         }
     }
 

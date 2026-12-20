@@ -102,18 +102,19 @@ private final class HashList {
         if buffer.count >= 64 * 1024 { flush() }
     }
 
-    /// Deletes each recorded hash, then the list.
-    func discard(_ remove: (String) -> Void) {
+    /// The hashes this attempt wrote, then the list is removed. The files stay until the caller decides.
+    func recorded() -> [String] {
         flush()
         close()
         guard let reader = FileHandle(forReadingAtPath: url.path) else {
             try? FileManager.default.removeItem(at: url)
-            return
+            return []
         }
         defer {
             try? reader.close()
             try? FileManager.default.removeItem(at: url)
         }
+        var hashes: [String] = []
         var pending = Data()
         while true {
             let piece = (try? reader.read(upToCount: 64 * 1024)) ?? Data()
@@ -122,11 +123,12 @@ private final class HashList {
             while let newline = pending.firstIndex(of: 10) {
                 let line = pending[..<newline]
                 if !line.isEmpty {
-                    remove(String(decoding: line, as: UTF8.self))
+                    hashes.append(String(decoding: line, as: UTF8.self))
                 }
                 pending.removeSubrange(..<pending.index(after: newline))
             }
         }
+        return hashes
     }
 
     /// The attempt was published. Drop the list and leave the chunks.
@@ -252,8 +254,12 @@ private final class ChunkStore {
     }
 
     func discardNew() {
-        let root = self.root
-        createdList.discard { hash in
+        let hashes = createdList.recorded()
+        guard !hashes.isEmpty else { return }
+        // A missing file was just written again. An older version may already name it.
+        // Delete it only when every version was read and none of them name it.
+        guard let live = try? Vault.referencedNames(root), live.complete else { return }
+        for hash in hashes where !live.chunks.contains(hash) {
             try? FileManager.default.removeItem(at: root.appendingPathComponent("chunks").appendingPathComponent(String(hash.prefix(2))).appendingPathComponent(hash))
         }
     }
@@ -333,8 +339,10 @@ private final class TreeStore {
     }
 
     func discardNew() {
-        let root = self.root
-        createdList.discard { hash in
+        let hashes = createdList.recorded()
+        guard !hashes.isEmpty else { return }
+        guard let live = try? Vault.referencedNames(root), live.complete else { return }
+        for hash in hashes where !live.trees.contains(hash) {
             try? FileManager.default.removeItem(at: root.appendingPathComponent("trees").appendingPathComponent(String(hash.prefix(2))).appendingPathComponent(hash))
         }
     }
@@ -1067,16 +1075,25 @@ enum Vault {
         if !FileManager.default.fileExists(atPath: body.path) {
             throw ChronicleError.fail("That version is already gone.")
         }
+        // Read the time before the head is removed. The log uses the same record a thinning pass does.
+        let created = pinFromHead(vault, id).created
         try FileManager.default.removeItem(at: body)
         try? FileManager.default.removeItem(at: directory.appendingPathComponent(id + ".head.json"))
         invalidateTotals(vault.path)
+        let removed = [PrunedVersion(id: id, created: created)]
         do {
             let result = try collectGarbage(vault)
+            recordThinning(
+                vault,
+                PruneResult(removed: removed, freed: result.freed, complete: result.complete),
+                at: Date()
+            )
             guard result.complete else {
                 throw ChronicleError.fail("That version was deleted. Unused chunks were left in place because another version could not be read.")
             }
             return result.freed
         } catch let error as ChronicleError where error.code == .versionListUnreadable {
+            recordThinning(vault, PruneResult(removed: removed, freed: 0, complete: false), at: Date())
             throw ChronicleError.fail("That version was deleted. Unused chunks were left in place because the version list could not be read.")
         }
     }
@@ -1395,11 +1412,18 @@ enum Vault {
         return HealOutcome(pruned: .none, recount: recount)
     }
 
-    private static func collectGarbage(_ vault: URL) throws -> GarbageResult {
-        let names = try snapshotDirectoryNames(vault)
-        var liveChunks = Set<String>()
-        var liveTrees = Set<String>()
+    /// Hashes named by a published version. `complete` is false when a version or a directory record could not be read.
+    /// The caller then deletes nothing: the unreadable version may name the hash.
+    /// File-private so a failed snapshot can ask which hashes an older version still names.
+    fileprivate struct LiveNames {
+        var chunks = Set<String>()
+        var trees = Set<String>()
         var complete = true
+    }
+
+    fileprivate static func referencedNames(_ vault: URL) throws -> LiveNames {
+        let names = try snapshotDirectoryNames(vault)
+        var live = LiveNames()
         for name in names where name.hasSuffix(".json") && !name.hasSuffix(".head.json") {
             pauseForFolderRead()
             let id = String(name.dropLast(".json".count))
@@ -1410,26 +1434,31 @@ enum Vault {
                 if !inline.isEmpty {
                     for file in inline {
                         for hash in file.chunks where Digest.isHash(hash) {
-                            liveChunks.insert(hash)
+                            live.chunks.insert(hash)
                         }
                     }
                 }
                 if let tree = stored.tree, !tree.isEmpty {
                     let walked = walkTree(vault, tree)
-                    if !walked.problems.isEmpty { complete = false }
-                    liveTrees.formUnion(walked.trees)
+                    if !walked.problems.isEmpty { live.complete = false }
+                    live.trees.formUnion(walked.trees)
                     // Opening a version with an empty file list uses the directory record.
                     if inline.isEmpty {
-                        liveChunks.formUnion(walked.chunks)
+                        live.chunks.formUnion(walked.chunks)
                     }
                 }
             } catch {
-                complete = false
+                live.complete = false
             }
         }
-        let freed = reclaim(vault.appendingPathComponent("chunks"), live: liveChunks, complete: complete)
-            + reclaim(vault.appendingPathComponent("trees"), live: liveTrees, complete: complete)
-        return GarbageResult(freed: freed, complete: complete)
+        return live
+    }
+
+    private static func collectGarbage(_ vault: URL) throws -> GarbageResult {
+        let live = try referencedNames(vault)
+        let freed = reclaim(vault.appendingPathComponent("chunks"), live: live.chunks, complete: live.complete)
+            + reclaim(vault.appendingPathComponent("trees"), live: live.trees, complete: live.complete)
+        return GarbageResult(freed: freed, complete: live.complete)
     }
 
     /// Deletes partial names always. Deletes an unreferenced hash only when every version was read.
@@ -1776,7 +1805,7 @@ enum Vault {
         } else {
             current = .empty
         }
-        try? JSONFile.write(current.recording(result, at: now), to: url, pretty: true)
+        try? JSONFile.write(current.recording(result, at: now), to: url, pretty: false)
     }
 
     /// Label and reason live in the head. The version body is not opened.

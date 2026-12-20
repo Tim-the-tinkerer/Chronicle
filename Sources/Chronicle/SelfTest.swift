@@ -29,6 +29,7 @@ enum SelfTest {
             testEmptyDirectoryTriggersWatch,
             testManifestIsTheCommit,
             testFailureBeforeManifestRollsBack,
+            testAQuietRereadKeepsARestoredChunk,
             testStopLeavesThePreviousVersion,
             testCatchUpSavesAVersion,
             testCarriedForwardIsVisible,
@@ -62,6 +63,7 @@ enum SelfTest {
             testEmptyCheckDoesNotBlockTheNextFolder,
             testAQuietFolderIsStillCheckedOnItsInterval,
             testALongFolderWaitsForTheSmallOnes,
+            testAWaitingSnapshotKeepsItsLabel,
             testTheNewestHeadIsTheFolderSize,
             testAQuietCheckSaysNothingNew,
             testADailyReadCatchesBytesHiddenByTheModificationTime,
@@ -1319,6 +1321,58 @@ enum SelfTest {
         }
     }
 
+    /// An unchanged re-read writes a missing chunk again, then saves no version.
+    /// That write has to stay: the older version still names it. A chunk no version names is still removed.
+    private static func testAQuietRereadKeepsARestoredChunk() -> String? {
+        let root = temp("keep-chunk")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("payload".utf8).write(to: source.appendingPathComponent("note.txt"))
+            guard let snap = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "keep-chunk: no version"
+            }
+            guard let hash = snap.files.first(where: { $0.path == "note.txt" })?.chunks.first else {
+                return "keep-chunk: no chunk"
+            }
+            let chunk = chunkFile(vault, hash)
+            try FileManager.default.removeItem(at: chunk)
+            let again = try Vault.snapshot(source: source, vault: vault, label: "", reason: "watch", verify: true)
+            if again != nil { return "keep-chunk: an unchanged folder saved a version" }
+            if !FileManager.default.fileExists(atPath: chunk.path) {
+                return "keep-chunk: the restored chunk was removed"
+            }
+            let dest = root.appendingPathComponent("out.txt")
+            try Vault.restoreFile(vault: vault, snapshot: snap.id, path: "note.txt", dest: dest, allowInsideSource: false)
+            if try Data(contentsOf: dest) != Data("payload".utf8) {
+                return "keep-chunk: restore did not match"
+            }
+            let fresh = randomData(count: 300, seed: 9)
+            try fresh.write(to: source.appendingPathComponent("fresh.bin"))
+            Vault.fault = .publishingManifest
+            do {
+                _ = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false)
+                return "keep-chunk: the failed version was published"
+            } catch {
+                if error.localizedDescription != "Simulated failure." {
+                    return "keep-chunk: \(error.localizedDescription)"
+                }
+            }
+            let freshHash = Digest.sha256(fresh)
+            if FileManager.default.fileExists(atPath: chunkFile(vault, freshHash).path) {
+                return "keep-chunk: a new chunk survived a failed snapshot"
+            }
+            if !FileManager.default.fileExists(atPath: chunk.path) {
+                return "keep-chunk: the old chunk was removed with the new one"
+            }
+            return nil
+        } catch {
+            return "keep-chunk: \(error.localizedDescription)"
+        }
+    }
+
     private static func testStopLeavesThePreviousVersion() -> String? {
         let root = temp("stop")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2537,6 +2591,12 @@ enum SelfTest {
             if try Data(contentsOf: chunk) != before {
                 return "delete: an unreadable list still freed a chunk"
             }
+            let logged = Vault.thinningHistory(vault)
+            if !logged.readable || logged.log.removed != 1 || logged.log.freed != 0
+                || logged.log.passes.first?.complete != false
+                || logged.log.passes.first?.versions.map(\.id) != [snap.id] {
+                return "delete: the log missed the version \(logged.log.removed) \(logged.log.passes.first?.versions.map(\.id) ?? [])"
+            }
             if ChronicleError.versionListUnreadable.code != .versionListUnreadable {
                 return "delete: the version list error has no identity"
             }
@@ -3063,6 +3123,42 @@ enum SelfTest {
         return nil
     }
 
+    /// A second snapshot keeps the label from the moment it was asked for.
+    /// The snapshot that finishes first must not clear a label typed for the one waiting.
+    /// A menu snapshot of another folder does not take the selected folder's label.
+    private static func testAWaitingSnapshotKeepsItsLabel() -> String? {
+        let selected = AppModel.SnapshotLabel.resolve(libraryID: "A", selection: "A", reason: "manual", field: "  note  ")
+        if selected.text != "note" || !selected.stamped {
+            return "label: the selected folder did not keep \(selected.text)"
+        }
+        let waiting = AppModel.SnapshotLabel.resolve(libraryID: nil, selection: "A", reason: "manual", field: "next")
+        if waiting.text != "next" || !waiting.stamped {
+            return "label: a snapshot of the selected folder dropped \(waiting.text)"
+        }
+        let other = AppModel.SnapshotLabel.resolve(libraryID: "B", selection: "A", reason: "manual", field: "note")
+        if other.text != "" || other.stamped {
+            return "label: another folder took the selected label"
+        }
+        let watch = AppModel.SnapshotLabel.resolve(libraryID: "A", selection: "A", reason: "watch", field: "note")
+        if watch.text != "" || watch.stamped {
+            return "label: an automatic check used the field"
+        }
+        let first = AppModel.SnapshotLabel.resolve(libraryID: "A", selection: "A", reason: "first", field: "start")
+        if first.text != "start" || !first.stamped {
+            return "label: the first snapshot dropped \(first.text)"
+        }
+        if !AppModel.SnapshotLabel.shouldClearField(stamped: true, applied: "note", field: "note") {
+            return "label: the field would keep a label that was stored"
+        }
+        if AppModel.SnapshotLabel.shouldClearField(stamped: true, applied: "note", field: "next") {
+            return "label: a label typed for the next snapshot would be cleared"
+        }
+        if AppModel.SnapshotLabel.shouldClearField(stamped: false, applied: "", field: "note") {
+            return "label: another folder would clear the field"
+        }
+        return nil
+    }
+
     /// A long folder waits behind shorter folders that are due. Its own interval still applies.
     /// Duration wins once a walk has finished. Before that, 20 GiB is enough to wait.
     private static func testALongFolderWaitsForTheSmallOnes() -> String? {
@@ -3095,6 +3191,12 @@ enum SelfTest {
         }
         if AppModel.isLongFolder(logicalBytes: 41 * gib, walkSeconds: 119) {
             return "pace: a walk under two minutes stayed long"
+        }
+        if AppModel.recordsWalkPace(snapshotReturned: false) {
+            return "pace: a snapshot that threw would be recorded"
+        }
+        if !AppModel.recordsWalkPace(snapshotReturned: true) {
+            return "pace: a finished walk would be ignored"
         }
         let ordered = AppModel.orderFolders(["small", "long", "other", "nas"], long: ["long", "nas"])
         if ordered != ["small", "other", "long", "nas"] {
@@ -4357,6 +4459,9 @@ enum SelfTest {
                 return "thin-log: the newer pass was \(history.log.passes[0].versions.map(\.id))"
             }
             let saved = try Data(contentsOf: vault.appendingPathComponent("thinning.json"))
+            if saved.contains(10) || saved.contains(13) {
+                return "thin-log: the file was not compact"
+            }
             try Data("{".utf8).write(to: vault.appendingPathComponent("thinning.json"))
             if Vault.thinningHistory(vault).readable { return "thin-log: a broken file was treated as empty" }
             try copyManifest(vault, from: snap.id, to: "20261003-120000-bbbbbbb6", created: "2026-10-03T12:00:00.000Z")
@@ -4375,6 +4480,22 @@ enum SelfTest {
             let carried = Vault.thinningHistory(moved)
             if !carried.readable || carried.log.removed != 2 || carried.log.freed != 10 || carried.log.passes.count != 2 {
                 return "thin-log: the move kept \(carried.log.removed) \(carried.log.freed)"
+            }
+            let heads = try Vault.listHeads(moved)
+            guard let target = heads.first else { return "thin-log: nothing left to delete" }
+            let freed = try Vault.delete(vault: moved, id: target.id)
+            let afterDelete = Vault.thinningHistory(moved)
+            if !afterDelete.readable || afterDelete.log.removed != carried.log.removed + 1
+                || afterDelete.log.passes.first?.versions.map(\.id) != [target.id]
+                || afterDelete.log.passes.first?.complete != true
+                || afterDelete.log.passes.first?.freed != freed
+                || afterDelete.log.freed != carried.log.freed + freed
+                || afterDelete.log.since != carried.log.since {
+                return "thin-log: a deleted version was \(afterDelete.log.removed) \(afterDelete.log.passes.first?.versions.map(\.id) ?? [])"
+            }
+            let written = try Data(contentsOf: moved.appendingPathComponent("thinning.json"))
+            if written.contains(10) || written.contains(13) {
+                return "thin-log: a deleted version was not compact"
             }
             return nil
         } catch {

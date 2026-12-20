@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.58
+
+- A snapshot that waits its turn keeps the label that was in the field when you asked for it.
+
+## 1.0.57
+
+- A snapshot that does not save a version keeps a chunk or directory record an older version still needs. The thinning list updates when a snapshot thins. A deleted version leaves the list. A folder that could not be read is not shown as empty. A failed snapshot does not make a long folder look quick.
+
+## 1.0.56
+
+- A version you delete is included in the thinning history.
+
+## 1.0.55
+
+- The thinning history file is compact JSON.
+
 ## 1.0.54
 
 - Changing the folders in a history keeps a usual name you already chose to include. A snapshot does not put the old list back.

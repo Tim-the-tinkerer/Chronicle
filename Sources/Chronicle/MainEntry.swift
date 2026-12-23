@@ -182,6 +182,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         login.target = self
         login.state = LoginItem.wantsEnabled ? .on : .off
         menu.addItem(login)
+        let help = NSMenuItem(title: MenuHelp.statusTitle, action: #selector(showHelp(_:)), keyEquivalent: "")
+        help.target = self
+        menu.addItem(help)
         let quit = NSMenuItem(title: "Quit Chronicle", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
         menu.addItem(quit)
@@ -218,6 +221,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func revealFolder(_ sender: Any?) { model.revealSource() }
     @objc private func revealHistory(_ sender: Any?) { model.revealVault() }
     @objc private func storeSnapshots(_ sender: Any?) { model.chooseSnapshotPlace() }
+
+    @objc private func showHelp(_ sender: Any?) {
+        let alert = NSAlert()
+        alert.messageText = MenuHelp.itemTitle
+        alert.informativeText = MenuHelp.text
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        if let window, window.isVisible {
+            alert.beginSheetModal(for: window)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
 
     @objc private func showAbout(_ sender: Any?) {
         let style = NSMutableParagraphStyle()
@@ -339,6 +356,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         windowMenu.addItem(.separator())
         windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
         NSApp.windowsMenu = windowMenu
+
+        let helpItem = NSMenuItem()
+        main.addItem(helpItem)
+        let helpMenu = NSMenu(title: MenuHelp.menuTitle)
+        helpItem.submenu = helpMenu
+        let chronicleHelp = helpMenu.addItem(withTitle: MenuHelp.itemTitle, action: #selector(showHelp(_:)), keyEquivalent: "?")
+        chronicleHelp.target = self
+        NSApp.helpMenu = helpMenu
 
         NSApp.mainMenu = main
     }

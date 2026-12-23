@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.60
+
+- Thinning and deleting a version read each directory record once.
+
+## 1.0.59
+
+- Help in the menu bar says how Chronicle works.
+
 ## 1.0.58
 
 - A snapshot that waits its turn keeps the label that was in the field when you asked for it.

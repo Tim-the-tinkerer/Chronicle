@@ -16,6 +16,7 @@ enum SelfTest {
             testRoundTrip,
             testStaleModificationTime,
             testGarbageCollectsOrphans,
+            testThinningReadsASharedDirectoryOnce,
             testDamagedChunk,
             testOverwriteWaitsUntilTheRestoreSucceeds,
             testAFolderIsNotReplacedByAFile,
@@ -78,6 +79,7 @@ enum SelfTest {
             testSymlinkDoesNotHideTheNextFolder,
             testMissingDirectoryRecordIsNamed,
             testMenuBarStatusLines,
+            testTheMenuBarHelpSaysHowItWorks,
             testVersionDaysGroupPreviousDays,
             testThinningSaysWhatItRemoved,
             testThinningHistoryTotalsSinceLoggingBegan,
@@ -439,6 +441,69 @@ enum SelfTest {
         } catch {
             return "gc: \(error.localizedDescription)"
         }
+    }
+
+    /// Many versions of one folder share directory records. Thinning reads each record once.
+    private static func testThinningReadsASharedDirectoryOnce() -> String? {
+        let root = temp("thin-once")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        do {
+            for index in 0..<6 {
+                let dir = source.appendingPathComponent("dir\(index)")
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try Data("note-\(index)".utf8).write(to: dir.appendingPathComponent("note.txt"))
+            }
+            guard let first = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "thin-once: no first version"
+            }
+            guard let kept = first.files.first(where: { $0.path == "dir0/note.txt" })?.chunks.first else {
+                return "thin-once: no kept chunk"
+            }
+            try Data("only-b".utf8).write(to: source.appendingPathComponent("extra.txt"))
+            guard let second = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "thin-once: no second version"
+            }
+            guard let extra = second.files.first(where: { $0.path == "extra.txt" })?.chunks.first else {
+                return "thin-once: no extra chunk"
+            }
+            try FileManager.default.removeItem(at: source.appendingPathComponent("extra.txt"))
+            guard let third = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "thin-once: no third version"
+            }
+            _ = try Vault.delete(vault: vault, id: second.id)
+            let reads = Vault.gcDirectoryReadCount()
+            let trees = directoryRecords(vault)
+            if trees < 7 { return "thin-once: only \(trees) directory records" }
+            if reads != trees {
+                return "thin-once: read \(reads) directory records for \(trees) still stored"
+            }
+            if FileManager.default.fileExists(atPath: chunkFile(vault, extra).path) {
+                return "thin-once: a chunk from the deleted version stayed"
+            }
+            if !FileManager.default.fileExists(atPath: chunkFile(vault, kept).path) {
+                return "thin-once: a chunk another version names was deleted"
+            }
+            let dest = root.appendingPathComponent("kept")
+            try Vault.restore(vault: vault, snapshot: third.id, dest: dest, allowInsideSource: false)
+            if try Data(contentsOf: dest.appendingPathComponent("dir0/note.txt")) != Data("note-0".utf8) {
+                return "thin-once: the remaining version lost a file"
+            }
+            return nil
+        } catch {
+            return "thin-once: \(error.localizedDescription)"
+        }
+    }
+
+    private static func directoryRecords(_ vault: URL) -> Int {
+        let root = vault.appendingPathComponent("trees")
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return 0 }
+        var count = 0
+        for case let url as URL in enumerator where Digest.isHash(url.lastPathComponent) {
+            count += 1
+        }
+        return count
     }
 
     private static func testDamagedChunk() -> String? {
@@ -3540,6 +3605,25 @@ enum SelfTest {
         let away = BarStatus.line(name: "Drafts", policy: "day", dirty: true, sourceExists: true, vaultReachable: false)
         if away.canSnapshot || away.title != "Drafts — snapshots are unavailable" {
             return "menu: an unplugged drive was \(away.title)"
+        }
+        return nil
+    }
+
+    private static func testTheMenuBarHelpSaysHowItWorks() -> String? {
+        if MenuHelp.statusTitle != "Help" || MenuHelp.menuTitle != "Help" || MenuHelp.itemTitle != "Chronicle Help" {
+            return "help: the menu title changed"
+        }
+        let text = MenuHelp.text
+        let lines = [
+            "The watched folder is only read.",
+            "Snapshots are stored on an external drive.",
+            "A network share is a separate choice.",
+            "Quit is in that menu.",
+            "Close does not quit.",
+            "A restore does not replace a folder with a file.",
+        ]
+        for line in lines where !text.contains(line) {
+            return "help: missing \(line)"
         }
         return nil
     }

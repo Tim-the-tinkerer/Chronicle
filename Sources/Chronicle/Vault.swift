@@ -596,6 +596,11 @@ enum Vault {
 
     static func headFileReadCount() -> Int { headFileReads }
 
+    /// Directory records read by the last pass that named live chunks. A shared record counts once.
+    private static var gcDirectoryReads = 0
+
+    static func gcDirectoryReadCount() -> Int { gcDirectoryReads }
+
     static func listHeads(_ vault: URL) throws -> [SnapshotHead] {
         let directory = vault.appendingPathComponent("snapshots")
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
@@ -1421,9 +1426,74 @@ enum Vault {
         var complete = true
     }
 
+    /// One directory record, reduced to the names thinning needs. The JSON is not kept.
+    private struct DirFacts {
+        var children: [String]
+        var chunks: [String]
+        var problem: Bool
+    }
+
     fileprivate static func referencedNames(_ vault: URL) throws -> LiveNames {
         let names = try snapshotDirectoryNames(vault)
         var live = LiveNames()
+        var cache: [String: DirFacts] = [:]
+        var walked = Set<String>()
+        var chunksTaken = Set<String>()
+        var reads = 0
+
+        func facts(_ hash: String) -> DirFacts {
+            if let cached = cache[hash] { return cached }
+            pauseForFolderRead()
+            reads += 1
+            var children: [String] = []
+            var chunks: [String] = []
+            var problem = false
+            do {
+                let nodes = try readNodes(vault, hash)
+                children.reserveCapacity(nodes.count)
+                for node in nodes {
+                    if node.kind == "dir" {
+                        if let child = node.tree {
+                            children.append(child)
+                        } else {
+                            problem = true
+                        }
+                    } else if node.kind != "link" {
+                        for chunk in node.chunks ?? [] where Digest.isHash(chunk) {
+                            chunks.append(chunk)
+                        }
+                    }
+                }
+            } catch {
+                problem = true
+            }
+            let info = DirFacts(children: children, chunks: chunks, problem: problem)
+            cache[hash] = info
+            return info
+        }
+
+        // A directory already walked is not read again. Chunks are taken only for a version
+        // whose file list is empty, because an inline list is the record of that version.
+        func walk(_ root: String, collectChunks: Bool) {
+            var pending = [root]
+            while let hash = pending.popLast() {
+                if !Digest.isHash(hash) {
+                    live.complete = false
+                    continue
+                }
+                live.trees.insert(hash)
+                let info = facts(hash)
+                if info.problem { live.complete = false }
+                let takeChunks = collectChunks && chunksTaken.insert(hash).inserted
+                if takeChunks {
+                    live.chunks.formUnion(info.chunks)
+                }
+                if walked.insert(hash).inserted || takeChunks {
+                    pending.append(contentsOf: info.children)
+                }
+            }
+        }
+
         for name in names where name.hasSuffix(".json") && !name.hasSuffix(".head.json") {
             pauseForFolderRead()
             let id = String(name.dropLast(".json".count))
@@ -1439,18 +1509,13 @@ enum Vault {
                     }
                 }
                 if let tree = stored.tree, !tree.isEmpty {
-                    let walked = walkTree(vault, tree)
-                    if !walked.problems.isEmpty { live.complete = false }
-                    live.trees.formUnion(walked.trees)
-                    // Opening a version with an empty file list uses the directory record.
-                    if inline.isEmpty {
-                        live.chunks.formUnion(walked.chunks)
-                    }
+                    walk(tree, collectChunks: inline.isEmpty)
                 }
             } catch {
                 live.complete = false
             }
         }
+        gcDirectoryReads = reads
         return live
     }
 
@@ -1463,6 +1528,94 @@ enum Vault {
 
     /// Deletes partial names always. Deletes an unreferenced hash only when every version was read.
     private static func reclaim(_ root: URL, live: Set<String>, complete: Bool) -> Int64 {
+        if let freed = reclaimFast(root.path, live: live, complete: complete) {
+            return freed
+        }
+        return reclaimEnumerated(root, live: live, complete: complete)
+    }
+
+    /// True when this name is a partial, an unreferenced hash, or a damaged file that can go.
+    private static func reclaimDecision(
+        name: String,
+        siblingExists: Bool,
+        live: Set<String>,
+        complete: Bool
+    ) -> Bool {
+        if name.hasSuffix(".partial") { return true }
+        if complete && Digest.isHash(name) && !live.contains(name) { return true }
+        guard let hash = damagedStem(name), Digest.isHash(hash) else { return false }
+        if siblingExists { return true }
+        return complete && !live.contains(hash)
+    }
+
+    /// One directory listing. Nil means this volume cannot list that way.
+    private static func bulkNames(_ path: String) -> [(name: String, type: UInt32, size: Int64)]? {
+        let fd = open(path, O_RDONLY | O_DIRECTORY)
+        if fd < 0 { return nil }
+        defer { close(fd) }
+        var list = attrlist(
+            bitmapcount: u_short(ATTR_BIT_MAP_COUNT),
+            reserved: 0,
+            commonattr: attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+                | attrgroup_t(ATTR_CMN_NAME)
+                | attrgroup_t(ATTR_CMN_OBJTYPE)
+                | attrgroup_t(ATTR_CMN_ERROR),
+            volattr: 0,
+            dirattr: 0,
+            fileattr: attrgroup_t(ATTR_FILE_DATALENGTH),
+            forkattr: 0
+        )
+        let capacity = 64 * 1024
+        var buffer = [UInt8](repeating: 0, count: capacity)
+        var items: [(name: String, type: UInt32, size: Int64)] = []
+        while true {
+            pauseForFolderRead()
+            let count = buffer.withUnsafeMutableBytes { raw -> Int32 in
+                guard let base = raw.baseAddress else { return -1 }
+                return getattrlistbulk(fd, &list, base, capacity, 0)
+            }
+            if count < 0 { return nil }
+            if count == 0 { break }
+            var offset = 0
+            for _ in 0..<count {
+                guard offset + 4 <= buffer.count else { break }
+                let length = Int(buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) })
+                guard length >= 4, offset + length <= buffer.count else { break }
+                if let item = bulkItem(buffer, start: offset, length: length) {
+                    items.append(item)
+                }
+                offset += length
+            }
+        }
+        return items
+    }
+
+    /// Lists each shard in one pass, then unlinks. A volume that cannot list this way returns nil.
+    private static func reclaimFast(_ path: String, live: Set<String>, complete: Bool) -> Int64? {
+        guard let items = bulkNames(path) else { return nil }
+        var freed: Int64 = 0
+        for item in items where item.type == 2 {
+            let child = path + "/" + item.name
+            if let nested = reclaimFast(child, live: live, complete: complete) {
+                freed += nested
+            } else {
+                freed += reclaimEnumerated(URL(fileURLWithPath: child, isDirectory: true), live: live, complete: complete)
+            }
+        }
+        var present = Set<String>()
+        present.reserveCapacity(items.count)
+        for item in items { present.insert(item.name) }
+        for item in items where item.type == 1 {
+            let sibling = damagedStem(item.name).map { present.contains($0) } ?? false
+            guard reclaimDecision(name: item.name, siblingExists: sibling, live: live, complete: complete) else { continue }
+            let full = path + "/" + item.name
+            let removed = full.withCString { unlink($0) == 0 }
+            if removed { freed += item.size }
+        }
+        return freed
+    }
+
+    private static func reclaimEnumerated(_ root: URL, live: Set<String>, complete: Bool) -> Int64 {
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
@@ -1476,16 +1629,13 @@ enum Vault {
             let name = url.lastPathComponent
             let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             guard values?.isRegularFile == true else { continue }
-            let unreferenced = complete && Digest.isHash(name) && !live.contains(name)
-            // A .damaged sibling goes once the good file is back, even if this pass
-            // already removed that file because nothing names it anymore.
-            let retired = damagedStem(name).map { hash -> Bool in
-                guard Digest.isHash(hash) else { return false }
-                let sibling = url.deletingLastPathComponent().appendingPathComponent(hash)
-                if FileManager.default.fileExists(atPath: sibling.path) { return true }
-                return complete && !live.contains(hash)
-            } ?? false
-            if name.hasSuffix(".partial") || unreferenced || retired {
+            let sibling: Bool
+            if let hash = damagedStem(name) {
+                sibling = FileManager.default.fileExists(atPath: url.deletingLastPathComponent().appendingPathComponent(hash).path)
+            } else {
+                sibling = false
+            }
+            if reclaimDecision(name: name, siblingExists: sibling, live: live, complete: complete) {
                 let size = Int64(values?.fileSize ?? 0)
                 try? FileManager.default.removeItem(at: url)
                 freed += size

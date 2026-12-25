@@ -25,6 +25,8 @@ enum SelfTest {
             testRestoreDirectoryWritesTheFolder,
             testRefusesWatchedFolder,
             testPutBackWritesTheFileWhereItWas,
+            testPutBackKeepsTheCurrentFile,
+            testPutBackDoesNotThinTheVersionItCopies,
             testRejectsPathEscape,
             testClosedEditIsVisible,
             testEmptyDirectoryTriggersWatch,
@@ -76,11 +78,14 @@ enum SelfTest {
             testRetentionThinsOldVersions,
             testLabeledVersionsStay,
             testMissingParentUsesTheSurvivingVersion,
+            testAGoneVersionDropsItsRow,
+            testALeftoverRestoreIsNotBackedUp,
             testSymlinkDoesNotHideTheNextFolder,
             testMissingDirectoryRecordIsNamed,
             testMenuBarStatusLines,
             testTheMenuBarHelpSaysHowItWorks,
             testVersionDaysGroupPreviousDays,
+            testVersionDaysFoldIntoMonths,
             testThinningSaysWhatItRemoved,
             testThinningHistoryTotalsSinceLoggingBegan,
             testStreamingBrowseMatchesTheDiff,
@@ -1152,6 +1157,154 @@ enum SelfTest {
             return nil
         } catch {
             return "putback: \(error.localizedDescription)"
+        }
+    }
+
+    /// Put Back stores the current file, labeled, before it writes the older copy.
+    /// An unchanged file saves nothing. The label keeps that version when older days are thinned.
+    private static func testPutBackKeepsTheCurrentFile() -> String? {
+        let root = temp("put-back-keep")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("saved".utf8).write(to: source.appendingPathComponent("note.txt"))
+            guard let snap = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "putback-keep: no version"
+            }
+            let before = try Vault.listHeads(vault).count
+            try Vault.putBack(vault: vault, snapshot: snap.id, path: "note.txt", source: source)
+            if try Vault.listHeads(vault).count != before {
+                return "putback-keep: an unchanged file saved a version"
+            }
+            if try Data(contentsOf: source.appendingPathComponent("note.txt")) != Data("saved".utf8) {
+                return "putback-keep: an unchanged file was rewritten"
+            }
+            try Data("edited".utf8).write(to: source.appendingPathComponent("note.txt"))
+            try Vault.putBack(vault: vault, snapshot: snap.id, path: "note.txt", source: source)
+            if try Data(contentsOf: source.appendingPathComponent("note.txt")) != Data("saved".utf8) {
+                return "putback-keep: the saved bytes were not written"
+            }
+            let heads = try Vault.listHeads(vault)
+            let labeled = heads.filter { $0.label == "Before putting back note.txt" }
+            guard labeled.count == 1, let kept = labeled.first else {
+                return "putback-keep: the current file was not saved"
+            }
+            if kept.reason != "watch" {
+                return "putback-keep: reason was \(kept.reason)"
+            }
+            let aside = root.appendingPathComponent("aside")
+            try Vault.restoreFile(
+                vault: vault,
+                snapshot: kept.id,
+                path: "note.txt",
+                dest: aside.appendingPathComponent("note.txt"),
+                allowInsideSource: false
+            )
+            if try Data(contentsOf: aside.appendingPathComponent("note.txt")) != Data("edited".utf8) {
+                return "putback-keep: the saved version is not the edit"
+            }
+            let day = "20261001-120000-bbbbbbb1"
+            let saved = "20261001-160000-bbbbbbb3"
+            let extra = "20261001-180000-bbbbbbb2"
+            try copyManifest(vault, from: snap.id, to: day, created: "2026-10-01T12:00:00.000Z")
+            try copyManifest(vault, from: kept.id, to: saved, created: "2026-10-01T16:00:00.000Z", label: kept.label, reason: kept.reason)
+            try copyManifest(vault, from: snap.id, to: extra, created: "2026-10-01T18:00:00.000Z")
+            _ = try Vault.prune(vault: vault, now: Date())
+            let left = Set(try Vault.listHeads(vault).map(\.id))
+            if !left.contains(saved) || !left.contains(kept.id) || !left.contains(day) {
+                return "putback-keep: a labeled version was thinned \(left.sorted())"
+            }
+            if left.contains(extra) {
+                return "putback-keep: an unlabeled version was kept with it"
+            }
+            if try Vault.load(vault, saved).label != "Before putting back note.txt" {
+                return "putback-keep: the label was lost"
+            }
+            let aged = root.appendingPathComponent("aged")
+            try Vault.restoreFile(
+                vault: vault,
+                snapshot: saved,
+                path: "note.txt",
+                dest: aged.appendingPathComponent("note.txt"),
+                allowInsideSource: false
+            )
+            if try Data(contentsOf: aged.appendingPathComponent("note.txt")) != Data("edited".utf8) {
+                return "putback-keep: the kept version lost the edit"
+            }
+            return nil
+        } catch {
+            return "putback-keep: \(error.localizedDescription)"
+        }
+    }
+
+    /// The snapshot before Put Back must not thin. An aged version can be the one
+    /// being copied, and deleting it first drops the only chunk that copy needs.
+    private static func testPutBackDoesNotThinTheVersionItCopies() -> String? {
+        let root = temp("put-back-aged")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        let day = "20200101-120000-bbbbbbb1"
+        let aged = "20200101-180000-bbbbbbb2"
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("anchor".utf8).write(to: source.appendingPathComponent("note.txt"))
+            guard let anchor = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "putback-aged: no anchor"
+            }
+            try copyManifest(vault, from: anchor.id, to: day, created: "2020-01-01T12:00:00.000Z")
+            try Data("saved".utf8).write(to: source.appendingPathComponent("note.txt"))
+            guard let saved = try Vault.snapshot(source: source, vault: vault, label: "", reason: "watch", verify: false) else {
+                return "putback-aged: the saved bytes were not stored"
+            }
+            guard let hash = saved.files.first(where: { $0.path == "note.txt" })?.chunks.first else {
+                return "putback-aged: no chunk"
+            }
+            try copyManifest(vault, from: saved.id, to: aged, created: "2020-01-01T18:00:00.000Z")
+            _ = try Vault.delete(vault: vault, id: saved.id)
+            if !FileManager.default.fileExists(atPath: chunkFile(vault, hash).path) {
+                return "putback-aged: the saved chunk was removed early"
+            }
+            let heads = try Vault.listHeads(vault)
+            let pins = heads.map { Vault.Retention.Pin(id: $0.id, label: $0.label, reason: $0.reason) }
+            if Vault.Retention.keep(pins, now: Date()).contains(aged) {
+                return "putback-aged: the aged version would have stayed"
+            }
+            try Data("edited".utf8).write(to: source.appendingPathComponent("note.txt"))
+            try Vault.putBack(vault: vault, snapshot: aged, path: "note.txt", source: source)
+            if try Data(contentsOf: source.appendingPathComponent("note.txt")) != Data("saved".utf8) {
+                return "putback-aged: the saved bytes were not written"
+            }
+            let after = try Vault.listHeads(vault)
+            if !after.contains(where: { $0.id == aged }) {
+                return "putback-aged: the version being copied was thinned"
+            }
+            guard let kept = after.first(where: { $0.label == "Before putting back note.txt" }) else {
+                return "putback-aged: the current file was not saved"
+            }
+            let aside = root.appendingPathComponent("aside")
+            try Vault.restoreFile(
+                vault: vault,
+                snapshot: kept.id,
+                path: "note.txt",
+                dest: aside.appendingPathComponent("note.txt"),
+                allowInsideSource: false
+            )
+            if try Data(contentsOf: aside.appendingPathComponent("note.txt")) != Data("edited".utf8) {
+                return "putback-aged: the saved version is not the edit"
+            }
+            let removed = try Vault.prune(vault: vault, now: Date())
+            if !removed.removed.contains(where: { $0.id == aged }) {
+                return "putback-aged: a later thin left \(removed.removed.map(\.id))"
+            }
+            if try Data(contentsOf: source.appendingPathComponent("note.txt")) != Data("saved".utf8) {
+                return "putback-aged: a later thin changed the file"
+            }
+            return nil
+        } catch {
+            return "putback-aged: \(error.localizedDescription)"
         }
     }
 
@@ -4078,6 +4231,98 @@ enum SelfTest {
         }
     }
 
+    /// A measured row stays while that version is listed. It leaves when the version does,
+    /// and a parent file that comes back uses the head again.
+    private static func testAGoneVersionDropsItsRow() -> String? {
+        let root = temp("row-cache")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("alpha".utf8).write(to: source.appendingPathComponent("a.txt"))
+            guard let first = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "row: no first version"
+            }
+            Thread.sleep(forTimeInterval: 1.1)
+            try Data("bravo".utf8).write(to: source.appendingPathComponent("b.txt"))
+            guard let second = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "row: no second version"
+            }
+            Thread.sleep(forTimeInterval: 1.1)
+            guard let third = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "row: no third version"
+            }
+            let directory = vault.appendingPathComponent("snapshots")
+            let parentBody = directory.appendingPathComponent(second.id + ".json")
+            let savedParent = try Data(contentsOf: parentBody)
+            try FileManager.default.removeItem(at: parentBody)
+            let measured = Vault.rowGlances(vault: vault, heads: [third.head])
+            if measured[third.id]?.quiet != false {
+                return "row: a missing parent still said nothing new"
+            }
+            if Vault.rowCacheCount(vault: vault) != 1 {
+                return "row: the measurement was not kept"
+            }
+            try savedParent.write(to: parentBody)
+            let restored = Vault.rowGlances(vault: vault, heads: [third.head])
+            if restored[third.id] != VersionGlance(newBytes: 0, quiet: true) {
+                return "row: a parent that came back stayed measured"
+            }
+            if Vault.rowCacheCount(vault: vault) != 0 {
+                return "row: a parent that came back left the row in place"
+            }
+            try FileManager.default.removeItem(at: parentBody)
+            _ = Vault.rowGlances(vault: vault, heads: [third.head])
+            if Vault.rowCacheCount(vault: vault) != 1 { return "row: the row was not measured again" }
+            try FileManager.default.removeItem(at: directory.appendingPathComponent(third.id + ".json"))
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(third.id + ".head.json"))
+            let heads = try Vault.listHeads(vault)
+            if heads.contains(where: { $0.id == third.id }) { return "row: the deleted version stayed listed" }
+            _ = Vault.rowGlances(vault: vault, heads: heads)
+            if Vault.rowCacheCount(vault: vault) != 0 {
+                return "row: a gone version kept its row"
+            }
+            _ = first
+            return nil
+        } catch {
+            return "row: \(error.localizedDescription)"
+        }
+    }
+
+    /// Power lost during a restore leaves `.chronicle-restore-…` beside the file. The next snapshot does not store it.
+    private static func testALeftoverRestoreIsNotBackedUp() -> String? {
+        let root = temp("restore-leftover")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        do {
+            let notes = source.appendingPathComponent("notes")
+            try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+            try Data("page".utf8).write(to: notes.appendingPathComponent("a.txt"))
+            guard try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) != nil else {
+                return "leftover: no first version"
+            }
+            try Data("partial".utf8).write(to: source.appendingPathComponent(".chronicle-restore-power"))
+            try Data("partial".utf8).write(to: notes.appendingPathComponent(".chronicle-restore-power"))
+            if try Vault.snapshot(source: source, vault: vault, label: "", reason: "watch", verify: false) != nil {
+                return "leftover: an unfinished restore started a version"
+            }
+            guard let kept = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "leftover: a manual snapshot was dropped"
+            }
+            if kept.files.contains(where: { RelPath.isRestoreLeftover($0.path) }) {
+                return "leftover: the partial file was stored"
+            }
+            if !kept.files.contains(where: { $0.path == "notes/a.txt" }) {
+                return "leftover: the real file was left out"
+            }
+            return nil
+        } catch {
+            return "leftover: \(error.localizedDescription)"
+        }
+    }
+
     /// A symlink to a folder is stored, not followed, and must not hide the next real folder.
     private static func testSymlinkDoesNotHideTheNextFolder() -> String? {
         let root = temp("skip-link")
@@ -4317,6 +4562,68 @@ enum SelfTest {
         }
         if days[4].heads.map(\.id) != ["not-an-id"] {
             return "days: an undated version was \(days[4].heads.map(\.id))"
+        }
+        if days.dropLast().contains(where: { !$0.timeOnly }) || days[4].timeOnly {
+            return "days: a recent day hid its clock"
+        }
+        return nil
+    }
+
+    /// Ten days stay as days. The day that is ten days old, and anything older, fold into the month.
+    private static func testVersionDaysFoldIntoMonths() -> String? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        var parts = DateComponents()
+        parts.calendar = calendar
+        parts.timeZone = calendar.timeZone
+        parts.year = 2026
+        parts.month = 11
+        parts.day = 21
+        parts.hour = 15
+        guard let now = calendar.date(from: parts) else { return "months: no clock" }
+        let month = DateFormatter()
+        month.locale = Locale.current
+        month.calendar = calendar
+        month.timeZone = calendar.timeZone
+        month.setLocalizedDateFormatFromTemplate("yMMMM")
+        guard let november = calendar.date(from: parts),
+              let octoberDate = calendar.date(byAdding: .month, value: -1, to: november) else {
+            return "months: no month"
+        }
+        let heads = [
+            versionHead("2026-11-21T14:00:00.000Z", "20261121-140000-aaaaaaaa"),
+            versionHead("2026-11-12T00:30:00.000Z", "20261112-003000-aaaaaaab"),
+            versionHead("2026-11-11T23:00:00.000Z", "20261111-230000-aaaaaaac"),
+            versionHead("2026-11-02T08:00:00.000Z", "20261102-080000-aaaaaaad"),
+            versionHead("2026-10-20T12:00:00.000Z", "20261020-120000-aaaaaaae"),
+            versionHead("still-nope", "not-an-id"),
+        ]
+        let days = VersionDays.group(heads, now: now, calendar: calendar)
+        if days.map(\.id) != ["2026-11-21", "2026-11-12", "2026-11", "2026-10", "other"] {
+            return "months: order was \(days.map(\.id))"
+        }
+        if days[0].title != "Today" || !days[0].opensFlat || !days[0].timeOnly {
+            return "months: today was \(days[0].title)"
+        }
+        if days[2].title != month.string(from: november) || days[2].timeOnly || days[2].opensFlat {
+            return "months: November was \(days[2].title) clock=\(days[2].timeOnly)"
+        }
+        if days[2].heads.map(\.id) != ["20261111-230000-aaaaaaac", "20261102-080000-aaaaaaad"] {
+            return "months: November held \(days[2].heads.map(\.id))"
+        }
+        if days[3].title != month.string(from: octoberDate) || days[3].heads.map(\.id) != ["20261020-120000-aaaaaaae"] {
+            return "months: October was \(days[3].title) \(days[3].heads.map(\.id))"
+        }
+        if days.dropFirst().contains(where: \.opensFlat) {
+            return "months: an older group stayed open"
+        }
+        let alone = VersionDays.group(
+            [versionHead("2026-10-20T12:00:00.000Z", "20261020-120000-aaaaaaae")],
+            now: now,
+            calendar: calendar
+        )
+        if alone.count != 1 || !alone[0].opensFlat || alone[0].showsHeader || alone[0].id != "2026-10" {
+            return "months: one month was \(alone.map { "\($0.id) flat=\($0.opensFlat) header=\($0.showsHeader)" })"
         }
         return nil
     }

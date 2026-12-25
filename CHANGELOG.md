@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.64
+
+- Put Back does not thin the history before copying the file.
+
+## 1.0.63
+
+- Versions older than 10 days are listed under their month.
+
+## 1.0.62
+
+- Put Back saves the current file before replacing it.
+
+## 1.0.61
+
+- A restore that did not finish is not backed up. The format lists the daily check. A version row is dropped when that version is gone.
+
 ## 1.0.60
 
 - Thinning and deleting a version read each directory record once.

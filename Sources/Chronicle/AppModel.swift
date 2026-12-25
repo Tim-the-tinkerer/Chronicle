@@ -830,6 +830,7 @@ final class AppModel: ObservableObject {
         libraries.removeAll { $0.id == id }
         dirty.remove(id)
         forgetSchedule(id)
+        Vault.discardRowGlances(URL(fileURLWithPath: library.vault))
         if selection == id {
             selection = libraries.first?.id
             UserDefaults.standard.set(selection, forKey: defaultsKey)
@@ -1354,7 +1355,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// One file goes back to its path in the watched folder. The copy finishes before that file is replaced.
+    /// One file goes back to its path in the watched folder.
+    /// The current folder is saved first when it has changed. The copy finishes before that file is replaced.
     func putBackSelectedFile() {
         guard !working, let library = selectedLibrary, let id = selectedSnapshotID, let row = selectedRow else {
             banner = "Choose a file in this version."
@@ -1382,7 +1384,7 @@ final class AppModel: ObservableObject {
         let vault = URL(fileURLWithPath: library.vault)
         let alert = NSAlert()
         alert.messageText = "Put \(name) back?"
-        alert.informativeText = "Chronicle writes the saved copy first. The file in the watched folder is replaced only after that copy is complete."
+        alert.informativeText = "Chronicle writes the saved copy first. The file in the watched folder is replaced only after that copy is complete. Edits since the last version are saved first."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Put Back")
         alert.addButton(withTitle: "Cancel")

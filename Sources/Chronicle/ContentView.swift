@@ -458,7 +458,7 @@ struct ContentView: View {
 
     private func versionRows(_ day: VersionDay) -> some View {
         ForEach(day.heads) { head in
-            versionRow(head, timeOnly: day.showsHeader)
+            versionRow(head, timeOnly: day.timeOnly)
                 .tag(head.id)
                 .contentShape(Rectangle())
                 .onTapGesture {

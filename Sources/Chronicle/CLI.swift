@@ -6,7 +6,7 @@ enum CLI {
     \(AppInfo.author) — \(AppInfo.github)
 
     Each version stores only what changed. History lives in a vault you name.
-    The watched folder is only read. Snapshots are stored on an external drive. A network share is a separate choice. A restore does not replace a folder with a file. A version deleted by hand is recorded in the thinning history.
+    The watched folder is only read. Snapshots are stored on an external drive. A network share is a separate choice. A restore does not replace a folder with a file. A restore that did not finish is not backed up. A version deleted by hand is recorded in the thinning history.
 
     Usage:
       Chronicle                              Launch the app

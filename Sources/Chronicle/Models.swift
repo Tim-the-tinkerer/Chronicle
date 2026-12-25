@@ -82,41 +82,68 @@ enum TimeText {
 }
 
 /// The version list. The newest day stays open. Each earlier day starts collapsed.
+/// A version older than ten days is listed under its month.
 struct VersionDay: Identifiable, Equatable {
     var id: String
     var title: String
     var opensFlat: Bool
     var showsHeader: Bool
+    /// The title already names the day, so each row shows the time.
+    var timeOnly: Bool
     var heads: [SnapshotHead]
 }
 
 enum VersionDays {
+    /// Calendar days that stay their own row. An older day is listed under its month.
+    static let recentDays = 10
+
     static func group(_ heads: [SnapshotHead], now: Date = Date(), calendar: Calendar = .current) -> [VersionDay] {
-        var order: [String] = []
-        var buckets: [String: [SnapshotHead]] = [:]
+        var dayOrder: [String] = []
+        var dayBuckets: [String: [SnapshotHead]] = [:]
+        var monthOrder: [String] = []
+        var monthBuckets: [String: [SnapshotHead]] = [:]
+        var monthDates: [String: Date] = [:]
         var other: [SnapshotHead] = []
+        let today = calendar.startOfDay(for: now)
         for head in heads {
             guard let date = TimeText.parse(head.created) ?? Vault.Retention.date(from: head.id) else {
                 other.append(head)
                 continue
             }
             let parts = calendar.dateComponents([.year, .month, .day], from: date)
-            let key = String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
-            if buckets[key] == nil {
-                order.append(key)
-                buckets[key] = []
+            let age = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: today).day ?? 0
+            if age >= recentDays {
+                let key = String(format: "%04d-%02d", parts.year ?? 0, parts.month ?? 0)
+                if monthBuckets[key] == nil {
+                    monthOrder.append(key)
+                    monthBuckets[key] = []
+                    monthDates[key] = date
+                }
+                monthBuckets[key]?.append(head)
+            } else {
+                let key = String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+                if dayBuckets[key] == nil {
+                    dayOrder.append(key)
+                    dayBuckets[key] = []
+                }
+                dayBuckets[key]?.append(head)
             }
-            buckets[key]?.append(head)
         }
-        order.sort(by: >)
+        dayOrder.sort(by: >)
+        monthOrder.sort(by: >)
         let dayFormatter = DateFormatter()
         dayFormatter.locale = Locale.current
         dayFormatter.calendar = calendar
         dayFormatter.timeZone = calendar.timeZone
         dayFormatter.dateStyle = .medium
         dayFormatter.timeStyle = .none
-        var days: [VersionDay] = order.map { key in
-            let items = buckets[key] ?? []
+        let monthFormatter = DateFormatter()
+        monthFormatter.locale = Locale.current
+        monthFormatter.calendar = calendar
+        monthFormatter.timeZone = calendar.timeZone
+        monthFormatter.setLocalizedDateFormatFromTemplate("yMMMM")
+        var days: [VersionDay] = dayOrder.map { key in
+            let items = dayBuckets[key] ?? []
             let date = TimeText.parse(items[0].created) ?? Vault.Retention.date(from: items[0].id) ?? now
             let title: String
             if calendar.isDate(date, inSameDayAs: now) {
@@ -127,16 +154,29 @@ enum VersionDays {
             } else {
                 title = dayFormatter.string(from: date)
             }
-            return VersionDay(id: key, title: title, opensFlat: false, showsHeader: false, heads: items)
+            return VersionDay(id: key, title: title, opensFlat: false, showsHeader: false, timeOnly: true, heads: items)
+        }
+        days += monthOrder.map { key in
+            let items = monthBuckets[key] ?? []
+            let date = monthDates[key] ?? now
+            return VersionDay(
+                id: key,
+                title: monthFormatter.string(from: date),
+                opensFlat: false,
+                showsHeader: false,
+                timeOnly: false,
+                heads: items
+            )
         }
         if !other.isEmpty {
-            days.append(VersionDay(id: "other", title: "Other", opensFlat: false, showsHeader: false, heads: other))
+            days.append(VersionDay(id: "other", title: "Other", opensFlat: false, showsHeader: false, timeOnly: false, heads: other))
         }
         let several = days.count > 1
         return days.enumerated().map { index, day in
             var copy = day
             copy.opensFlat = index == 0
             copy.showsHeader = several
+            copy.timeOnly = several && day.timeOnly
             return copy
         }
     }
@@ -390,6 +430,14 @@ enum RelPath {
             if names.contains(name) && VaultConfig.defaultSkip.contains(name) {
                 return true
             }
+        }
+        return false
+    }
+
+    /// A sibling left behind when a restore did not finish. The name is `.chronicle-restore-` and a UUID.
+    static func isRestoreLeftover(_ path: String) -> Bool {
+        for part in path.split(separator: "/") where part.hasPrefix(".chronicle-restore-") {
+            return true
         }
         return false
     }

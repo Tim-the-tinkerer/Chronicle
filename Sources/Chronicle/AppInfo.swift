@@ -2,8 +2,8 @@ import Foundation
 
 enum AppInfo {
     static let name = "Chronicle"
-    static let version = "1.0.60"
-    static let build = "61"
+    static let version = "1.0.64"
+    static let build = "65"
     static let bundleID = "com.tim.chronicle"
     static let format = "CHRONICLE/1"
     static let tagline = "A personal time machine"
@@ -23,6 +23,6 @@ enum MenuHelp {
 
     Closing the window leaves Chronicle in the menu bar. The schedule keeps running. Quit is in that menu. Close does not quit.
 
-    Take Snapshot saves a version now. Stop Snapshot ends that snapshot before the version is saved. Restore writes a new copy. A restore does not replace a folder with a file. Put Back writes one file back into the watched folder, and replaces that file only after the saved copy is complete.
+    Take Snapshot saves a version now. Stop Snapshot ends that snapshot before the version is saved. Restore writes a new copy. A restore does not replace a folder with a file. Put Back saves edits since the last version first, then writes one file back into the watched folder, and replaces that file only after the saved copy is complete.
     """
 }

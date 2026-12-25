@@ -432,6 +432,7 @@ enum Vault {
         label: String,
         reason: String,
         verify: Bool,
+        thin: Bool = true,
         progress: ((String) -> Void)? = nil,
         isCancelled: (() -> Bool)? = nil
     ) throws -> Snapshot? {
@@ -544,9 +545,13 @@ enum Vault {
             updated.created = fresh.created
         }
         try? JSONFile.write(updated, to: configURL, pretty: true)
-        let thinned = (try? pruneUnlocked(vault, now: Date())) ?? .none
-        snap.pruned = thinned.count
-        snap.pruneDetail = thinned
+        // Put Back skips this. Thinning can delete the version about to be copied,
+        // and the copy then fails with that chunk gone. The next snapshot still thins.
+        if thin {
+            let thinned = (try? pruneUnlocked(vault, now: Date())) ?? .none
+            snap.pruned = thinned.count
+            snap.pruneDetail = thinned
+        }
         if retainFilesForTest, let tree = snap.tree {
             snap.files = try expandTree(vault, tree)
         }
@@ -730,29 +735,68 @@ enum Vault {
         return storedGlance(snap.stats)
     }
 
+    private static let rowCacheLock = NSLock()
     private static var rowCache: [String: VersionGlance] = [:]
 
+    /// Rows remembered for one history. A version that has left the list is not among them.
+    static func rowCacheCount(vault: URL) -> Int {
+        let prefix = vault.path + "\n"
+        rowCacheLock.lock()
+        let count = rowCache.keys.filter { $0.hasPrefix(prefix) }.count
+        rowCacheLock.unlock()
+        return count
+    }
+
+    /// Forgets every remembered row for this history. Removing the folder, or moving it, calls this.
+    static func discardRowGlances(_ vault: URL) {
+        let prefix = vault.path + "\n"
+        rowCacheLock.lock()
+        rowCache = rowCache.filter { !$0.key.hasPrefix(prefix) }
+        rowCacheLock.unlock()
+    }
+
     /// The version list. Rows whose parent file is present use the head. A missing parent
-    /// is measured once and kept: a saved version does not change.
+    /// is measured once and kept while that version is still listed. A version that has
+    /// left the list drops its row. A parent file that is back uses the head again.
     static func rowGlances(vault: URL, heads: [SnapshotHead]) -> [String: VersionGlance] {
         let directory = vault.appendingPathComponent("snapshots")
         let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
         let present = names.map(Set.init)
         let prefix = vault.path + "\n"
+        rowCacheLock.lock()
+        if present != nil {
+            let live = Set(heads.map(\.id))
+            for key in rowCache.keys where key.hasPrefix(prefix) {
+                let id = String(key.dropFirst(prefix.count))
+                if !live.contains(id) { rowCache.removeValue(forKey: key) }
+            }
+        }
+        rowCacheLock.unlock()
         var shown: [String: VersionGlance] = [:]
         shown.reserveCapacity(heads.count)
         for head in heads {
             let key = prefix + head.id
-            if let cached = rowCache[key] {
-                shown[head.id] = cached
-                continue
-            }
             let parentMissing = present.map { listed in
                 head.parent.map { !listed.contains($0 + ".json") } ?? false
             } ?? false
+            // A list that cannot be read uses the head and leaves a saved measurement in place.
+            if present == nil {
+                shown[head.id] = storedGlance(head.stats)
+                continue
+            }
+            rowCacheLock.lock()
+            let cached = parentMissing ? rowCache[key] : nil
+            if !parentMissing { rowCache.removeValue(forKey: key) }
+            rowCacheLock.unlock()
+            if let cached {
+                shown[head.id] = cached
+                continue
+            }
             if parentMissing, let snap = try? load(vault, head.id) {
                 let glance = self.glance(vault: vault, snap: snap)
+                rowCacheLock.lock()
                 rowCache[key] = glance
+                rowCacheLock.unlock()
                 shown[head.id] = glance
             } else {
                 shown[head.id] = storedGlance(head.stats)
@@ -989,6 +1033,7 @@ enum Vault {
     }
 
     /// Writes one file back to its path in the watched folder.
+    /// The current folder is stored first, labeled, and only when it changed.
     /// The saved copy is finished before the file there is replaced. A folder is not put back here.
     @discardableResult
     static func putBack(vault: URL, snapshot id: String, path: String, source: URL) throws -> URL {
@@ -1020,6 +1065,18 @@ enum Vault {
         if lstatInfo(destination.path)?.kind == "dir" {
             throw ChronicleError.fail("A folder is where that file should be.")
         }
+        // An automatic reason saves nothing when the folder matches the latest version.
+        // The label keeps the version when something did change. A failure here leaves the file.
+        // Thinning is skipped so this snapshot cannot delete the version being copied.
+        let name = (path as NSString).lastPathComponent
+        _ = try snapshot(
+            source: root,
+            vault: vault,
+            label: "Before putting back \(name)",
+            reason: "watch",
+            verify: false,
+            thin: false
+        )
         let store = ChunkStore(root: vault)
         if entry.kind == "link" {
             try writeLink(destination, target: entry.target ?? "", name: entry.path)
@@ -1265,6 +1322,7 @@ enum Vault {
         }
         invalidateTotals(source.path)
         invalidateTotals(dest.path)
+        discardRowGlances(source)
     }
 
     /// File by file, so a failure mid-copy can delete the partial folder and leave the original.
@@ -3537,7 +3595,7 @@ enum Vault {
         }
 
         func noteSkip(_ path: String, stored: Bool, covered: Bool) {
-            let routine = RelPath.isExcluded(path, names: skip)
+            let routine = RelPath.isExcluded(path, names: skip) || RelPath.isRestoreLeftover(path)
             ledger.add(path, routine: routine)
             if stored {
                 ledger.noteExact(path)
@@ -3603,7 +3661,9 @@ enum Vault {
         }
 
         /// A checked name is that top-level folder or file. A usual name is left out at any depth.
+        /// A restore that did not finish is left out wherever it sits, so the next snapshot does not store it.
         func leavesOut(_ name: String, parent: String) -> Bool {
+            if name.hasPrefix(".chronicle-restore-") { return true }
             guard skip.contains(name) else { return false }
             if parent.isEmpty { return true }
             return VaultConfig.defaultSkip.contains(name)
@@ -3839,6 +3899,7 @@ enum Vault {
     }
 
     /// A sibling of the destination, so the final rename stays on the same drive.
+    /// A leftover with this prefix is left out of the next snapshot.
     private static func temporaryRestore(_ url: URL) -> URL {
         url.deletingLastPathComponent().appendingPathComponent(".chronicle-restore-\(UUID().uuidString)")
     }

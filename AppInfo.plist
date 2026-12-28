@@ -19,11 +19,11 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.64</string>
+    <string>1.0.66</string>
     <key>CFBundleVersion</key>
-    <string>65</string>
+    <string>67</string>
     <key>CFBundleGetInfoString</key>
-    <string>Chronicle 1.0.64</string>
+    <string>Chronicle 1.0.66</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 Tim-the-tinkerer</string>
     <key>LSMinimumSystemVersion</key>

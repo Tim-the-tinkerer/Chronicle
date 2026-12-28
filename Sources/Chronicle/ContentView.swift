@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import QuickLook
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
@@ -31,7 +33,13 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg)
         .onAppear { model.start() }
-        .onChange(of: model.selection) { _ in model.refresh() }
+        .quickLookPreview(Binding<URL?>(
+            get: { model.previewURL },
+            set: { if $0 == nil { model.dismissPreview() } }
+        ))
+        .onChange(of: model.selection) { _ in model.dismissPreview(); model.refresh() }
+        .onChange(of: model.selectedSnapshotID) { _ in model.dismissPreview() }
+        .onChange(of: model.selectedPath) { _ in model.followPreviewSelection() }
     }
 
     private var header: some View {
@@ -272,33 +280,40 @@ struct ContentView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            List(selection: $model.selectedPath) {
-                if filtering {
-                    if model.searching {
-                        Text("Searching…")
+            ScrollViewReader { proxy in
+                List(selection: $model.selectedPath) {
+                    if filtering {
+                        if model.searching {
+                            Text("Searching…")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Theme.muted)
+                        } else {
+                            SearchTree(nodes: model.searchTree)
+                        }
+                    } else if model.listing && model.rootEntries.isEmpty {
+                        Text("Reading…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.muted)
+                    } else if model.rootFailed {
+                        Text("This version could not be read.")
                             .font(.system(size: 11))
                             .foregroundStyle(Theme.muted)
                     } else {
-                        SearchTree(nodes: model.searchTree)
+                        VersionTree(rows: model.rootEntries, model: model, openFolders: $openFolders)
                     }
-                } else if model.listing && model.rootEntries.isEmpty {
-                    Text("Reading…")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.muted)
-                } else if model.rootFailed {
-                    Text("This version could not be read.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.muted)
-                } else {
-                    VersionTree(rows: model.rootEntries, model: model, openFolders: $openFolders)
+                }
+                .listStyle(.inset)
+                .scrollContentBackground(.hidden)
+                .onChange(of: model.previewAnchor) { path in
+                    guard let path else { return }
+                    proxy.scrollTo(path, anchor: .center)
                 }
             }
-            .listStyle(.inset)
-            .scrollContentBackground(.hidden)
             detail
             restoreBar
         }
         .background(Theme.bg)
+        .background(PreviewKeys(model: model, openFolders: openFolders, filtering: filtering).allowsHitTesting(false))
         .onChange(of: model.filter) { _ in model.scheduleSearch() }
     }
 
@@ -326,10 +341,27 @@ struct ContentView: View {
                     .foregroundStyle(Theme.muted)
             }
             Spacer()
+            if let progress = model.previewProgress {
+                ProgressView(progress)
+                    .progressViewStyle(.linear)
+                    .frame(width: 90)
+            }
+            Button(previewButtonTitle) {
+                model.togglePreview()
+            }
+            .controlSize(.small)
+            .disabled(!model.previewSession && !model.canPreview)
+            .help("Press Space to preview the saved version, and press Space again to close Quick Look. A large text file shows its first 256 KB. With Quick Look open, Up and Down move through this list. A text field still takes the space.")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Theme.panel)
+    }
+
+    private var previewButtonTitle: String {
+        if !model.previewSession { return "Preview" }
+        if model.previewURL == nil { return "Cancel Preview" }
+        return "Close Preview"
     }
 
     private var snapshotButtonTitle: String {
@@ -686,8 +718,9 @@ struct ContentView: View {
                     } label: {
                         EntryLabel(name: leaf(row.path), row: row, folder: true).tag(row.path)
                     }
+                    .id(row.path)
                 } else {
-                    EntryLabel(name: leaf(row.path), row: row, folder: false).tag(row.path)
+                    EntryLabel(name: leaf(row.path), row: row, folder: false).tag(row.path).id(row.path)
                 }
             }
         }
@@ -724,8 +757,9 @@ struct ContentView: View {
                     } label: {
                         EntryLabel(name: node.name, row: node.row, folder: true).tag(node.path)
                     }
+                    .id(node.path)
                 } else {
-                    EntryLabel(name: node.name, row: node.row, folder: false).tag(node.path)
+                    EntryLabel(name: node.name, row: node.row, folder: false).tag(node.path).id(node.path)
                 }
             }
         }
@@ -752,4 +786,141 @@ struct ContentView: View {
     private var hairlineVertical: some View {
         Rectangle().fill(Theme.border).frame(width: 1)
     }
+}
+
+/// Space toggles Quick Look from the file list and from the Quick Look panel.
+/// Up and Down move the file list only while that panel is key. The list keeps the arrows when Chronicle is key.
+struct PreviewKeys: NSViewRepresentable {
+    var model: AppModel
+    var openFolders: Set<String>
+    var filtering: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        context.coordinator.start()
+        return ClickThrough()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.model = model
+        context.coordinator.openFolders = openFolders
+        context.coordinator.filtering = filtering
+        let anchor = model.previewAnchor
+        guard anchor != context.coordinator.revealed else { return }
+        context.coordinator.revealed = anchor
+        guard anchor != nil else { return }
+        DispatchQueue.main.async { Self.scrollFileList() }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    /// The file list is the rightmost table in the Chronicle window.
+    private static func scrollFileList() {
+        guard let window = NSApp.windows.first(where: { $0.delegate is AppDelegate }),
+              let table = rightmostTable(in: window.contentView) else { return }
+        let row = table.selectedRow
+        if row >= 0 { table.scrollRowToVisible(row) }
+    }
+
+    private static func rightmostTable(in view: NSView?) -> NSTableView? {
+        guard let view else { return nil }
+        var best: NSTableView?
+        var bestX = -CGFloat.greatestFiniteMagnitude
+        func walk(_ view: NSView) {
+            if let table = view as? NSTableView {
+                let edge = table.convert(table.bounds, to: nil).maxX
+                if edge >= bestX {
+                    bestX = edge
+                    best = table
+                }
+            }
+            for child in view.subviews { walk(child) }
+        }
+        walk(view)
+        return best
+    }
+
+    final class Coordinator {
+        var model: AppModel?
+        var openFolders: Set<String> = []
+        var filtering = false
+        var revealed: String?
+        private var monitor: Any?
+
+        func start() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                self?.handle(event) ?? event
+            }
+        }
+
+        func stop() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        private func handle(_ event: NSEvent) -> NSEvent? {
+            guard let model else { return event }
+            let window = event.window ?? NSApp.keyWindow
+            let chronicle = window?.delegate is AppDelegate
+            let quickLook = window.map(PreviewKeys.isQuickLook) ?? false
+            let blocked: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+            let plain = event.modifierFlags.intersection(blocked).isEmpty
+            if plain, let window {
+                let action = PreviewKey.space(
+                    isSpace: event.keyCode == 49 || event.charactersIgnoringModifiers == " ",
+                    isRepeat: event.isARepeat,
+                    chronicleIsKey: chronicle,
+                    quickLookIsKey: quickLook,
+                    editingText: PreviewKeys.isEditingText(in: window),
+                    sheet: window.attachedSheet != nil,
+                    previewOpen: model.previewOpen,
+                    canPreview: model.canPreview
+                )
+                switch action {
+                case .pass:
+                    break
+                case .drop:
+                    return nil
+                case .toggle:
+                    model.togglePreview()
+                    return nil
+                }
+            }
+            guard model.previewOpen, quickLook, plain else { return event }
+            guard event.keyCode == 125 || event.keyCode == 126 else { return event }
+            let paths = filtering
+                ? PreviewWalk.search(model.searchTree)
+                : PreviewWalk.files(model.rootEntries, open: openFolders, children: model.childEntries)
+            guard let next = PreviewWalk.step(paths, current: model.selectedPath, down: event.keyCode == 125) else {
+                return nil
+            }
+            model.selectedPath = next
+            model.previewAnchor = next
+            return nil
+        }
+    }
+
+    /// The shared Quick Look panel, including a private subclass whose name still says so.
+    static func isQuickLook(_ window: NSWindow) -> Bool {
+        let name = NSStringFromClass(type(of: window))
+        if name.contains("QLPreview") || name.contains("QuickLook") { return true }
+        if let cls = NSClassFromString("QLPreviewPanel"), window.isKind(of: cls) { return true }
+        return false
+    }
+
+    /// A field editor, or a text field that has one. A label that is not being edited does not count.
+    static func isEditingText(in window: NSWindow) -> Bool {
+        guard let responder = window.firstResponder else { return false }
+        if let text = responder as? NSTextView { return text.isFieldEditor }
+        if let field = responder as? NSTextField { return field.currentEditor() != nil }
+        return false
+    }
+}
+
+private final class ClickThrough: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

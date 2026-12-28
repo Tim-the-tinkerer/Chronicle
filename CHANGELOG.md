@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.66
+
+- A large text file previews its first 256 KB, with a note that the rest is not shown. Quick Look was laying the whole file out on the main thread and locking up.
+- Space opens Quick Look from the file list and closes it while Quick Look is in front. A text field still takes Space. Holding Space does not open and close it again.
+- With Quick Look open, Up and Down move through the file list and the preview follows the selected file. A folder keeps the last file on screen. Changing the version or the watched folder still closes the preview.
+- Holding an arrow moves the highlight on every repeat and reads only the file you stop on.
+
+## 1.0.65
+
+- Preview a saved file with Space or Preview. Chronicle reads and verifies the selected file in the background and removes its temporary copy on dismissal.
+- Cancel a preview while the file is being prepared. Closing the window also cancels it.
+- Space still types a space in a text field, and it does not press the focused button.
+- A preview that is cancelled does not report a failure.
+
 ## 1.0.64
 
 - Put Back does not thin the history before copying the file.

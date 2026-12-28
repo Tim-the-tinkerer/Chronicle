@@ -1308,6 +1308,185 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @Published private(set) var previewURL: URL?
+    /// The file Quick Look is showing, or the first file while it is still being prepared.
+    @Published private(set) var previewCopy: PreviewCopy?
+    /// True from Space or Preview until the panel is closed. Arrow keys follow the list while this is set.
+    @Published private(set) var previewSession = false
+    /// The read in progress. Nil once the file on screen is ready and nothing is replacing it.
+    @Published private(set) var previewProgress: Progress?
+    /// The row Quick Look asked the file list to reveal. The list scrolls only for this, not for its own arrows.
+    @Published var previewAnchor: String?
+
+    private var shownCopy: PreviewCopy?
+    private var loadingCopy: PreviewCopy?
+    private var shownKey: PreviewTarget?
+    private var loadingKey: PreviewTarget?
+    /// Bumped so a preview scheduled for an earlier row does not start.
+    private var followGeneration = 0
+
+    private struct PreviewTarget: Equatable {
+        var vault: String
+        var snapshot: String
+        var path: String
+    }
+
+    var previewOpen: Bool { previewSession }
+
+    var canPreview: Bool {
+        guard !busy, selectedLibrary != nil, selectedSnapshotID != nil,
+              let row = selectedRow, row.kind == "file" else { return false }
+        return row.change != "removed" && row.change != "unread"
+    }
+
+    func dismissPreview() {
+        followGeneration += 1
+        let retiring = copiesToRetire()
+        guard previewSession || previewURL != nil || !retiring.isEmpty else { return }
+        // Clear the binding before Quick Look writes nil back, or that write calls in
+        // here again and discards the file twice.
+        previewSession = false
+        loadingCopy = nil
+        shownCopy = nil
+        loadingKey = nil
+        shownKey = nil
+        previewCopy = nil
+        previewProgress = nil
+        previewAnchor = nil
+        previewURL = nil
+        for copy in retiring { copy.discard() }
+    }
+
+    func togglePreview() {
+        if previewSession { dismissPreview(); return }
+        guard canPreview else { return }
+        previewSession = true
+        startPreviewNow()
+    }
+
+    /// Quick Look stays open. A regular file replaces the one on screen. A folder keeps the last file.
+    func followPreviewSelection() {
+        guard previewSession else { return }
+        guard let target = currentPreviewTarget(), canPreview else {
+            followGeneration += 1
+            cancelLoading()
+            return
+        }
+        if loadingKey != target { cancelLoading() }
+        if shownKey == target && loadingCopy == nil {
+            followGeneration += 1
+            return
+        }
+        if loadingKey == target { return }
+        followGeneration += 1
+        let generation = followGeneration
+        // A held arrow moves the highlight every repeat and reads only the row it stops on.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.followGeneration == generation, self.previewSession else { return }
+            self.startPreviewNow()
+        }
+    }
+
+    private func startPreviewNow() {
+        guard previewSession, let target = currentPreviewTarget(), canPreview else { return }
+        if loadingKey == target { return }
+        if shownKey == target && loadingCopy == nil { return }
+        let copy: PreviewCopy
+        do { copy = try PreviewCopy() }
+        catch {
+            banner = "Preview failed. " + error.localizedDescription
+            if shownCopy == nil && loadingCopy == nil { dismissPreview() }
+            return
+        }
+        cancelLoading()
+        loadingCopy = copy
+        loadingKey = target
+        previewProgress = copy.progress
+        if shownCopy == nil { previewCopy = copy }
+        let vault = URL(fileURLWithPath: target.vault)
+        // Serialize reads with pruning and relocation. Only the current request may present.
+        work.async {
+            let result = Result {
+                try Vault.previewFile(vault: vault, snapshot: target.snapshot, path: target.path, copy: copy)
+            }
+            DispatchQueue.main.async {
+                self.finishPreview(copy, target: target, result: result)
+            }
+        }
+    }
+
+    private func finishPreview(_ copy: PreviewCopy, target: PreviewTarget, result: Result<URL, Error>) {
+        guard loadingCopy === copy else {
+            copy.discard()
+            return
+        }
+        guard previewSession, currentPreviewTarget() == target else {
+            cancelLoading()
+            return
+        }
+        switch result {
+        case .success(let url):
+            let retired = shownCopy
+            shownCopy = copy
+            shownKey = target
+            loadingCopy = nil
+            loadingKey = nil
+            previewCopy = copy
+            previewProgress = nil
+            // Swap the open panel onto this file. Setting nil first would close it.
+            previewURL = url
+            guard let retired, retired !== copy else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    retired.discard()
+                    return
+                }
+                guard retired !== self.shownCopy, retired !== self.loadingCopy else { return }
+                retired.discard()
+            }
+        case .failure(let error):
+            loadingCopy = nil
+            loadingKey = nil
+            previewProgress = nil
+            copy.discard()
+            if shownCopy == nil {
+                previewCopy = nil
+                if !(error is CancellationError) {
+                    banner = "Preview failed. " + error.localizedDescription
+                }
+                dismissPreview()
+                return
+            }
+            if previewCopy === copy { previewCopy = shownCopy }
+            if error is CancellationError { return }
+            banner = "Preview failed. " + error.localizedDescription
+        }
+    }
+
+    private func cancelLoading() {
+        guard let loading = loadingCopy else { return }
+        loadingCopy = nil
+        loadingKey = nil
+        previewProgress = nil
+        if previewCopy === loading { previewCopy = shownCopy }
+        loading.discard()
+    }
+
+    private func currentPreviewTarget() -> PreviewTarget? {
+        guard let library = selectedLibrary, let id = selectedSnapshotID, let path = selectedPath else { return nil }
+        return PreviewTarget(vault: library.vault, snapshot: id, path: path)
+    }
+
+    private func copiesToRetire() -> [PreviewCopy] {
+        var seen = Set<ObjectIdentifier>()
+        var out: [PreviewCopy] = []
+        for copy in [loadingCopy, shownCopy, previewCopy].compactMap({ $0 }) {
+            let id = ObjectIdentifier(copy)
+            if seen.insert(id).inserted { out.append(copy) }
+        }
+        return out
+    }
+
     func restoreSelectedFile() {
         guard !working, let library = selectedLibrary, let id = selectedSnapshotID, let row = selectedRow else {
             banner = "Choose a file in this version."

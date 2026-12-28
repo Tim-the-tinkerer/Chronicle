@@ -97,6 +97,9 @@ enum SelfTest {
             testVersionTreeGroupsTheFiles,
             testOpeningADirectoryDoesNotReadItsChildren,
             testADatabaseWalkWaitsWhileAFolderIsOpen,
+            testPreviewWalkFollowsTheVisibleList,
+            testPreviewSpaceTogglesQuickLook,
+            testALargeTextPreviewDoesNotReadTheWholeFile,
         ]
         for test in tests {
             if let error = test() { return error }
@@ -344,6 +347,42 @@ enum SelfTest {
             if second.stats.removedFiles < 1 || second.stats.changedFiles < 1 {
                 return "restore: expected a removal and a change"
             }
+            let preview = try PreviewCopy()
+            defer { preview.discard() }
+            let saved = try Vault.previewFile(vault: vault, snapshot: first.id, path: "sub/a.txt", copy: preview)
+            guard saved.lastPathComponent == "a.txt", try Data(contentsOf: saved) == Data("alpha".utf8),
+                  !FileManager.default.fileExists(atPath: source.appendingPathComponent("sub/a.txt").path) else {
+                return "preview: wrong historical contents or recreated original"
+            }
+            preview.discard()
+            if FileManager.default.fileExists(atPath: preview.directory.path) { return "preview: leaked copy" }
+            let top = try PreviewCopy()
+            defer { top.discard() }
+            let topFile = try Vault.previewFile(vault: vault, snapshot: first.id, path: "b.txt", copy: top)
+            guard topFile.lastPathComponent == "b.txt",
+                  try Data(contentsOf: topFile) == Data("beta".utf8),
+                  try Data(contentsOf: source.appendingPathComponent("b.txt")) == Data("beta!".utf8) else {
+                return "preview: top-level file was wrong or the watched file changed"
+            }
+            for path in ["sub", "link", "../b.txt", "missing.txt"] {
+                let invalid = try PreviewCopy()
+                defer { invalid.discard() }
+                do {
+                    _ = try Vault.previewFile(vault: vault, snapshot: first.id, path: path, copy: invalid)
+                    return "preview: accepted invalid selection"
+                } catch {
+                    if FileManager.default.fileExists(atPath: invalid.directory.path) { return "preview: leaked directory" }
+                }
+            }
+            let cancelled = try PreviewCopy()
+            defer { cancelled.discard() }
+            cancelled.progress.cancel()
+            do {
+                _ = try Vault.previewFile(vault: vault, snapshot: first.id, path: "b.txt", copy: cancelled)
+                return "preview: ignored cancellation"
+            } catch is CancellationError {
+                if FileManager.default.fileExists(atPath: cancelled.directory.path) { return "preview: cancellation leaked copy" }
+            }
             let oldDest = root.appendingPathComponent("old")
             let newDest = root.appendingPathComponent("new")
             try Vault.restore(vault: vault, snapshot: first.id, dest: oldDest, allowInsideSource: false)
@@ -529,6 +568,14 @@ enum SelfTest {
             var raw = try Data(contentsOf: url)
             raw[raw.count - 1] ^= 0xFF
             try raw.write(to: url)
+            let copy = try PreviewCopy()
+            defer { copy.discard() }
+            do {
+                _ = try Vault.previewFile(vault: vault, snapshot: snap.id, path: "file.bin", copy: copy)
+                return "preview: accepted damaged chunk"
+            } catch {
+                if FileManager.default.fileExists(atPath: copy.directory.path) { return "preview: leaked damaged copy" }
+            }
             do {
                 try Vault.restore(vault: vault, snapshot: snap.id, dest: root.appendingPathComponent("out"), allowInsideSource: false)
                 return "damage: a flipped chunk restored"
@@ -3774,6 +3821,7 @@ enum SelfTest {
             "Quit is in that menu.",
             "Close does not quit.",
             "A restore does not replace a folder with a file.",
+            "Up and Down move through the list while Quick Look stays open.",
         ]
         for line in lines where !text.contains(line) {
             return "help: missing \(line)"
@@ -5671,6 +5719,151 @@ enum SelfTest {
             data[index] = UInt8(truncatingIfNeeded: mix.next())
         }
         return data
+    }
+
+    private static func testPreviewWalkFollowsTheVisibleList() -> String? {
+        let paths = ["a", "b", "c"]
+        if PreviewWalk.step(paths, current: "a", down: false) != nil { return "preview-walk: moved above the top" }
+        if PreviewWalk.step(paths, current: "c", down: true) != nil { return "preview-walk: moved past the end" }
+        if PreviewWalk.step(paths, current: "b", down: true) != "c" { return "preview-walk: down" }
+        if PreviewWalk.step(paths, current: "b", down: false) != "a" { return "preview-walk: up" }
+        if PreviewWalk.step(paths, current: nil, down: true) != "a" { return "preview-walk: first" }
+        if PreviewWalk.step(paths, current: nil, down: false) != "c" { return "preview-walk: last" }
+        if PreviewWalk.step(paths, current: "missing", down: true) != nil { return "preview-walk: a hidden row jumped" }
+        if PreviewWalk.step([], current: "a", down: true) != nil { return "preview-walk: empty" }
+        func row(_ path: String, _ kind: String) -> BrowserRow {
+            BrowserRow(path: path, kind: kind, change: "same", size: 0, newBytes: 0, chunkCount: 0)
+        }
+        let top = [row("a.txt", "file"), row("sub", "dir"), row("b.txt", "file")]
+        let nested = ["sub": [row("sub/c.txt", "file")]]
+        let closed = PreviewWalk.files(top, open: [], children: nested)
+        if closed != ["a.txt", "sub", "b.txt"] { return "preview-walk: a closed folder listed its children" }
+        let opened = PreviewWalk.files(top, open: ["sub"], children: nested)
+        if opened != ["a.txt", "sub", "sub/c.txt", "b.txt"] { return "preview-walk: an open folder was out of order" }
+        let found = [
+            FileTree.Node(name: "sub", path: "sub", row: nil, children: [
+                FileTree.Node(name: "c.txt", path: "sub/c.txt", row: nil, children: nil),
+            ]),
+        ]
+        if PreviewWalk.search(found) != ["sub", "sub/c.txt"] { return "preview-walk: search order" }
+        return nil
+    }
+
+    private static func testPreviewSpaceTogglesQuickLook() -> String? {
+        func act(
+            isSpace: Bool = true,
+            isRepeat: Bool = false,
+            command: Bool = false,
+            option: Bool = false,
+            control: Bool = false,
+            shift: Bool = false,
+            chronicleIsKey: Bool = true,
+            quickLookIsKey: Bool = false,
+            editingText: Bool = false,
+            sheet: Bool = false,
+            previewOpen: Bool = false,
+            canPreview: Bool = true
+        ) -> PreviewKey.Action {
+            PreviewKey.space(
+                isSpace: isSpace,
+                isRepeat: isRepeat,
+                command: command,
+                option: option,
+                control: control,
+                shift: shift,
+                chronicleIsKey: chronicleIsKey,
+                quickLookIsKey: quickLookIsKey,
+                editingText: editingText,
+                sheet: sheet,
+                previewOpen: previewOpen,
+                canPreview: canPreview
+            )
+        }
+        if act() != .toggle { return "preview-space: a selected file did not open" }
+        if act(previewOpen: true, canPreview: false) != .toggle { return "preview-space: an open preview did not close" }
+        if act(chronicleIsKey: false, quickLookIsKey: true, previewOpen: true) != .toggle {
+            return "preview-space: Quick Look did not take Space"
+        }
+        if act(isRepeat: true) != .drop { return "preview-space: a hold toggled again" }
+        if act(editingText: true) != .pass { return "preview-space: a text field lost Space" }
+        if act(sheet: true) != .pass { return "preview-space: a sheet lost Space" }
+        if act(command: true) != .pass { return "preview-space: Command-Space was taken" }
+        if act(option: true) != .pass { return "preview-space: Option-Space was taken" }
+        if act(control: true) != .pass { return "preview-space: Control-Space was taken" }
+        if act(shift: true) != .pass { return "preview-space: Shift-Space was taken" }
+        if act(chronicleIsKey: false) != .pass { return "preview-space: another window lost Space" }
+        if act(canPreview: false) != .pass { return "preview-space: a folder took Space" }
+        if act(isSpace: false) != .pass { return "preview-space: another key toggled" }
+        if act(chronicleIsKey: false, quickLookIsKey: true, canPreview: false) != .pass {
+            return "preview-space: Quick Look closed when nothing was open"
+        }
+        return nil
+    }
+
+    /// Quick Look lays text out on the main thread. Past 256 KB that locks the app, so the preview stops.
+    private static func testALargeTextPreviewDoesNotReadTheWholeFile() -> String? {
+        if PreviewLimit.cap(size: 10, name: "a.txt") != nil { return "preview-cap: a short text file was cut" }
+        if PreviewLimit.cap(size: PreviewLimit.textBytes, name: "a.txt") != nil {
+            return "preview-cap: a file at the limit was cut"
+        }
+        if PreviewLimit.cap(size: PreviewLimit.textBytes + 1, name: "notes.json") != PreviewLimit.textBytes {
+            return "preview-cap: json was not cut"
+        }
+        if PreviewLimit.cap(size: PreviewLimit.textBytes + 1, name: "main.go") != PreviewLimit.textBytes {
+            return "preview-cap: go was not cut"
+        }
+        if PreviewLimit.cap(size: PreviewLimit.textBytes + 1, name: "Makefile") != PreviewLimit.textBytes {
+            return "preview-cap: Makefile was not cut"
+        }
+        if PreviewLimit.cap(size: PreviewLimit.textBytes + 1, name: "App.tsx") != PreviewLimit.textBytes {
+            return "preview-cap: tsx was not cut"
+        }
+        if PreviewLimit.cap(size: PreviewLimit.textBytes + 1, name: "file.bin") != nil {
+            return "preview-cap: a binary file was cut"
+        }
+        if PreviewLimit.cap(size: PreviewLimit.textBytes + 1, name: "movie.mp4") != nil {
+            return "preview-cap: a movie was cut"
+        }
+        if PreviewLimit.cap(size: PreviewLimit.textBytes + 1, name: "video.ts") != nil {
+            return "preview-cap: a transport stream was cut"
+        }
+        let root = temp("preview-cap")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let vault = root.appendingPathComponent("vault")
+        let cap = Int(PreviewLimit.textBytes)
+        var text = Data(count: cap + 100)
+        var binary = Data(count: cap + 100)
+        for index in 0..<text.count {
+            text[index] = UInt8(index & 0xFF)
+            binary[index] = UInt8((index * 3) & 0xFF)
+        }
+        do {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try text.write(to: source.appendingPathComponent("notes.txt"))
+            try binary.write(to: source.appendingPathComponent("blob.bin"))
+            guard let snap = try Vault.snapshot(source: source, vault: vault, label: "", reason: "manual", verify: false) else {
+                return "preview-cap: no version"
+            }
+            let copy = try PreviewCopy()
+            defer { copy.discard() }
+            let saved = try Vault.previewFile(vault: vault, snapshot: snap.id, path: "notes.txt", copy: copy)
+            let shown = try Data(contentsOf: saved)
+            let note = Data(PreviewLimit.note(cap: PreviewLimit.textBytes).utf8)
+            if !shown.starts(with: note) { return "preview-cap: the note was missing" }
+            if shown.count != note.count + cap { return "preview-cap: showed \(shown.count) bytes" }
+            if shown.dropFirst(note.count) != text.prefix(cap) { return "preview-cap: the text prefix changed" }
+            if try Data(contentsOf: source.appendingPathComponent("notes.txt")) != text {
+                return "preview-cap: the watched text file changed"
+            }
+            let whole = try PreviewCopy()
+            defer { whole.discard() }
+            let blob = try Vault.previewFile(vault: vault, snapshot: snap.id, path: "blob.bin", copy: whole)
+            if try Data(contentsOf: blob) != binary { return "preview-cap: a binary preview was cut" }
+        } catch {
+            return "preview-cap: \(error.localizedDescription)"
+        }
+        return nil
     }
 
     /// Logical size of regular files, the same sum `directoryBytes` has to match.

@@ -1011,6 +1011,57 @@ enum Vault {
         }
     }
 
+    /// Read only the ancestors of this file in a tree-backed version.
+    static func previewFile(vault: URL, snapshot id: String, path: String, copy: PreviewCopy) throws -> URL {
+        let progress = copy.progress
+        var complete = false
+        defer { if !complete { copy.discard() } }
+        guard !progress.isCancelled else { throw CancellationError() }
+        guard RelPath.isSafe(path) else { throw ChronicleError.fail("Invalid preview path.") }
+        let stored = try readStored(vault, id)
+        let name = leafName(path)
+        let missing = ChronicleError.fail("This version has no regular file at that path.")
+        let entry: Entry
+        if let files = stored.files, !files.isEmpty {
+            guard let file = files.first(where: { $0.path == path }), file.kind == "file" else { throw missing }
+            entry = file
+        } else {
+            guard let root = stored.tree,
+                  let parent = try directoryHash(vault, root: root, path: parentPath(path)),
+                  let node = try readNodes(vault, parent).first(where: { $0.name == name }),
+                  node.kind == "file", let size = node.size, let chunks = node.chunks,
+                  let lengths = node.lengths else { throw missing }
+            entry = Entry(path: path, kind: "file", mode: 0, mtimeNS: 0, size: size,
+                          chunks: chunks, lengths: lengths, target: nil)
+        }
+        guard !progress.isCancelled else { throw CancellationError() }
+        let url = copy.directory.appendingPathComponent(name, isDirectory: false)
+        let root = copy.directory.standardizedFileURL.path
+        guard url.standardizedFileURL.path.hasPrefix(root + "/") else {
+            throw ChronicleError.fail("Invalid preview path.")
+        }
+        guard FileManager.default.createFile(atPath: url.path, contents: nil,
+                                             attributes: [.posixPermissions: 0o600]) else {
+            throw ChronicleError.fail("Could not create a temporary preview.")
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        let cap = PreviewLimit.cap(size: entry.size, name: name)
+        do {
+            if let cap, let note = PreviewLimit.note(cap: cap).data(using: .utf8) {
+                try handle.write(contentsOf: note)
+            }
+            try streamFile(entry, store: ChunkStore(root: vault), to: handle, progress: progress, maxBytes: cap)
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        guard !progress.isCancelled else { throw CancellationError() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: url.path)
+        complete = true
+        return url
+    }
+
     static func restoreFile(vault: URL, snapshot id: String, path: String, dest: URL, allowInsideSource: Bool) throws {
         let snap = try load(vault, id)
         guard let entry = snap.files.first(where: { $0.path == path }) else {
@@ -3841,10 +3892,53 @@ enum Vault {
         }
     }
 
-    private static func writeFile(_ url: URL, entry: Entry, store: ChunkStore) throws {
-        if entry.chunks.count != entry.lengths.count {
+    private static func streamFile(_ entry: Entry, store: ChunkStore, to handle: FileHandle,
+                                   progress: Progress? = nil, maxBytes: Int64? = nil) throws {
+        guard entry.chunks.count == entry.lengths.count else {
             throw ChronicleError.fail("\(entry.path) has a broken chunk list.")
         }
+        // A text preview stops early. Restore passes no cap and still requires the recorded size.
+        let goal = min(entry.size, maxBytes ?? entry.size)
+        var written: Int64 = 0
+        progress?.totalUnitCount = max(Int64(1), goal)
+        var lastMark = Date.distantPast
+        for (hash, length) in zip(entry.chunks, entry.lengths) {
+            if progress?.isCancelled == true { throw CancellationError() }
+            // Only a capped preview stops early. Restore reads every chunk and checks the recorded size.
+            if maxBytes != nil && written >= goal { break }
+            try autoreleasepool {
+                let data = try store.read(hash)
+                if data.count != length {
+                    throw ChronicleError.fail("\(entry.path) changed size inside a chunk.")
+                }
+                let count = Int64(data.count)
+                // Stop before this chunk would write past the recorded size. The subtraction
+                // is safe: a written total already past the size fails the first comparison.
+                if written > entry.size || count > entry.size - written {
+                    throw ChronicleError.fail("\(entry.path) did not restore to its recorded size.")
+                }
+                let room = goal - written
+                if count > room {
+                    try handle.write(contentsOf: data.prefix(Int(room)))
+                    written += room
+                } else {
+                    try handle.write(contentsOf: data)
+                    written += count
+                }
+            }
+            guard let progress else { continue }
+            let now = Date()
+            if written >= goal || now.timeIntervalSince(lastMark) >= 0.1 {
+                lastMark = now
+                progress.completedUnitCount = written
+            }
+        }
+        guard written == goal else {
+            throw ChronicleError.fail("\(entry.path) did not restore to its recorded size.")
+        }
+    }
+
+    private static func writeFile(_ url: URL, entry: Entry, store: ChunkStore) throws {
         try refuseFolder(at: url)
         // The original stays until every chunk has been read and the copy is complete.
         let partial = temporaryRestore(url)
@@ -3855,15 +3949,7 @@ enum Vault {
         FileManager.default.createFile(atPath: partial.path, contents: nil)
         let handle = try FileHandle(forWritingTo: partial)
         do {
-            var written = 0
-            for (hash, length) in zip(entry.chunks, entry.lengths) {
-                let data = try store.read(hash)
-                if data.count != length {
-                    throw ChronicleError.fail("\(entry.path) changed size inside a chunk.")
-                }
-                try handle.write(contentsOf: data)
-                written += data.count
-            }
+            try streamFile(entry, store: store, to: handle)
             // The bytes are durable before the original name is replaced. Sync while
             // the copy is still open: a mode of 000 cannot be opened again.
             let fd = handle.fileDescriptor
@@ -3874,9 +3960,6 @@ enum Vault {
                 throw ChronicleError.fail("\(entry.path) could not be put in place (\(String(cString: strerror(errno)))).")
             }
             try handle.close()
-            if Int64(written) != entry.size {
-                throw ChronicleError.fail("\(entry.path) did not restore to its recorded size.")
-            }
         } catch {
             try? handle.close()
             throw error

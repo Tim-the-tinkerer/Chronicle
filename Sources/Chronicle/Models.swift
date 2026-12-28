@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 struct ChronicleError: LocalizedError, CustomStringConvertible {
     enum Code: Equatable {
@@ -1015,6 +1016,113 @@ struct BrowserRow: Identifiable, Equatable {
     /// "changed" when a folder's saved contents differ and the folder entry itself does not.
     var contents: String = ""
     var id: String { path }
+}
+
+/// The visible file-list order while Quick Look is open. Up and Down stop at the ends.
+enum PreviewWalk {
+    static func step(_ paths: [String], current: String?, down: Bool) -> String? {
+        guard !paths.isEmpty else { return nil }
+        guard let current else { return down ? paths.first : paths.last }
+        // A row that is no longer on screen stays put. Jumping to an end would skip the list.
+        guard let index = paths.firstIndex(of: current) else { return nil }
+        let next = down ? index + 1 : index - 1
+        guard paths.indices.contains(next) else { return nil }
+        return paths[next]
+    }
+
+    /// Folders that are open contribute their children, in the same order the outline draws.
+    static func files(_ rows: [BrowserRow], open: Set<String>, children: [String: [BrowserRow]]) -> [String] {
+        var out: [String] = []
+        for row in rows {
+            out.append(row.path)
+            if row.kind == "dir", open.contains(row.path), let nested = children[row.path] {
+                out.append(contentsOf: files(nested, open: open, children: children))
+            }
+        }
+        return out
+    }
+
+    static func search(_ nodes: [FileTree.Node]) -> [String] {
+        var out: [String] = []
+        for node in nodes {
+            out.append(node.path)
+            if let nested = node.children {
+                out.append(contentsOf: search(nested))
+            }
+        }
+        return out
+    }
+}
+
+/// Unmodified Space opens and closes Quick Look. A text field, a sheet, and any other window keep the key.
+enum PreviewKey {
+    enum Action: Equatable {
+        case pass
+        /// A repeat of a Space this policy owns. Swallow it so a hold does not toggle twice.
+        case drop
+        case toggle
+    }
+
+    static func space(
+        isSpace: Bool,
+        isRepeat: Bool,
+        command: Bool = false,
+        option: Bool = false,
+        control: Bool = false,
+        shift: Bool = false,
+        chronicleIsKey: Bool,
+        quickLookIsKey: Bool,
+        editingText: Bool,
+        sheet: Bool,
+        previewOpen: Bool,
+        canPreview: Bool
+    ) -> Action {
+        guard isSpace else { return .pass }
+        if command || option || control || shift { return .pass }
+        if editingText || sheet { return .pass }
+        guard chronicleIsKey || quickLookIsKey else { return .pass }
+        guard previewOpen || canPreview else { return .pass }
+        return isRepeat ? .drop : .toggle
+    }
+}
+
+/// How much of a file Quick Look can show without locking the app.
+/// Text is laid out on the main thread. A 4 MB file stalls for about 3 seconds, and 16 MB does not return.
+enum PreviewLimit {
+    static let textBytes: Int64 = 256 * 1024
+
+    /// Source files the system type database does not call text. `.ts` is left out: that extension is a video.
+    static let sourceExtensions: Set<String> = [
+        "go", "rs", "kt", "kts", "cs", "vue", "jsx", "tsx", "scss", "sass", "less",
+        "dart", "scala", "hs", "ml", "clj", "cljs", "nim", "zig", "lua", "ex", "exs",
+        "erl", "hrl", "fs", "fsx", "gradle", "cfg", "conf", "lock", "tex", "rst",
+        "mjs", "cjs", "metal", "mm", "pl", "pm", "r", "jl", "v", "sv", "asm", "s",
+        "hh", "hpp", "cxx", "cc", "ino", "pde", "ps1", "bat", "cmd", "awk",
+    ]
+
+    static let sourceNames: Set<String> = [
+        "makefile", "gnumakefile", "dockerfile", "containerfile", "gemfile", "rakefile",
+        "brewfile", "podfile", "fastfile", "vagrantfile", "license", "readme", "changelog", "notice",
+    ]
+
+    /// Nil when the whole file can be shown. Otherwise the number of file bytes to put in the preview.
+    static func cap(size: Int64, name: String) -> Int64? {
+        guard size > textBytes, isText(name) else { return nil }
+        return textBytes
+    }
+
+    static func note(cap: Int64) -> String {
+        "Chronicle is showing the first \(cap / 1024) KB of this file.\n\n"
+    }
+
+    static func isText(_ name: String) -> Bool {
+        let base = (name as NSString).lastPathComponent
+        if sourceNames.contains(base.lowercased()) { return true }
+        let ext = (base as NSString).pathExtension.lowercased()
+        if sourceExtensions.contains(ext) { return true }
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
+        return type.conforms(to: .text) || type.conforms(to: .sourceCode)
+    }
 }
 
 /// The file list for one version, built without holding every chunk id.

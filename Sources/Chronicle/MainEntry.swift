@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        model.dismissPreview()
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
             self.statusItem = nil
@@ -77,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// Closing the window hides it. The schedule stays, and the Dock icon leaves.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if quitting { return true }
+        model.dismissPreview()
         sender.orderOut(nil)
         NSApp.setActivationPolicy(.accessory)
         return false
@@ -211,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func snapshot(_ sender: Any?) { model.takeSnapshot() }
     @objc private func stopSnapshot(_ sender: Any?) { model.stopSnapshot() }
     @objc private func reread(_ sender: Any?) { model.takeSnapshot(reason: "manual", verify: true) }
+    @objc private func previewSelected(_ sender: Any?) { model.togglePreview() }
     @objc private func restore(_ sender: Any?) { model.restoreSelected() }
     @objc private func restoreFile(_ sender: Any?) { model.restoreSelectedFile() }
     @objc private func putBack(_ sender: Any?) { model.putBackSelectedFile() }
@@ -309,6 +312,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let stopItem = fileMenu.addItem(withTitle: "Stop Snapshot", action: #selector(stopSnapshot(_:)), keyEquivalent: ".")
         stopItem.target = self
         fileMenu.addItem(.separator())
+        let previewItem = fileMenu.addItem(withTitle: "Preview", action: #selector(previewSelected(_:)), keyEquivalent: " ")
+        previewItem.keyEquivalentModifierMask = []
+        previewItem.target = self
         let restoreItem = fileMenu.addItem(withTitle: "Restore Version…", action: #selector(restore(_:)), keyEquivalent: "r")
         restoreItem.keyEquivalentModifierMask = [.command, .shift]
         restoreItem.target = self
@@ -377,6 +383,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             || menuItem.action == #selector(removeFolder(_:))
             || menuItem.action == #selector(editWatchedFolders(_:)) {
             return model.selectedLibrary != nil && !model.busy
+        }
+        if menuItem.action == #selector(previewSelected(_:)) {
+            guard model.previewOpen || model.canPreview else { return false }
+            // An open panel is also a table, and Space there picks a file. The three
+            // folder panels and a sheet keep Space for their own buttons.
+            guard let window = NSApp.keyWindow else { return false }
+            if window is NSOpenPanel || window is NSSavePanel { return false }
+            if window.delegate is FolderPickPanel
+                || window.delegate is WatchedFoldersPanel
+                || window.delegate is FolderSetupPanel {
+                return false
+            }
+            if window.attachedSheet != nil { return false }
+            // The monitor already toggles Space. This stays false while typing so a
+            // Space that was passed through is not also the menu item.
+            if PreviewKeys.isEditingText(in: window) { return false }
+            if window.delegate === self { return true }
+            return PreviewKeys.isQuickLook(window)
         }
         if menuItem.action == #selector(stopSnapshot(_:)) {
             return model.snapshotActive && !model.snapshotStopping

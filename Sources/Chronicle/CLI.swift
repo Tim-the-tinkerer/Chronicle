@@ -12,6 +12,7 @@ enum CLI {
       Chronicle                              Launch the app
 
     Closing the window leaves Chronicle in the menu bar. It keeps the schedule. Quit from that menu.
+    In the window, select a saved file and press Space to preview it. Press Space again to close Quick Look. A text file larger than 256 KB shows its first 256 KB. Up and Down move through the list while Quick Look stays open.
       Chronicle --self-test                  Engine checks, then exit
       Chronicle snapshot --source PATH --vault PATH [--label TEXT] [--verify]
       Chronicle list --vault PATH
